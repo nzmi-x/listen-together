@@ -112,7 +112,13 @@ With `BOT_KEY` set, `/music join CODE` opens the room socket as `renderer=bot&ke
 `bot.state {connected, following, volume, muted}` (also on connect and after joining/leaving voice), and the session
 service shows it to every member in `state.bot`. `connected` means "in a voice channel".
 
-- `bot.start` joins `CHANNEL_ID` (else stays in the channel it is in) and follows the room from its current position.
+- `bot.start {channelId?}` joins that voice channel (checked against the list the bot reports), else `CHANNEL_ID`, else
+  stays where it is, and follows the room from its current position. An unknown channel, or one where the bot lacks
+  View Channel + Connect + Speak, sends `error` (`bad_channel` / `no_permission`, relayed to the host) and leaves
+  `bot.state` unchanged. `bot.state` also carries `channelId` / `channelName` (null when not in voice).
+- On connect and on `bot.channels.request` (sent by the server on attach and when the host sends `bot.refresh`) the bot
+  reports `bot.channels`: every voice/stage channel with its member count; `joinable` needs a plain voice channel plus
+  View Channel, Connect and Speak.
 - `bot.stop` leaves voice and stops playing but **keeps the socket**, so the host can `bot.start` again.
 - Volume is the same linear PCM gain as `/music volume`; mute is gain 0 while the pipe keeps being consumed, so unmuting
   continues at the room position. A bad command is logged and ignored; `bot.state` is sent regardless.

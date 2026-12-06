@@ -85,6 +85,17 @@ class MusicGroup(app_commands.Group):
         await i.response.send_message(f"Volume {percent}%.", ephemeral=True)
 
 
+def describe_channels(guild, me) -> list[dict]:
+    """The guild's voice and stage channels as the app sees them. Only plain voice channels can be `joinable`
+    (the bot cannot speak on a stage without being invited), and only with View Channel + Connect + Speak."""
+    out = []
+    for ch in sorted([*guild.voice_channels, *guild.stage_channels], key=lambda c: (c.position, c.id)):
+        perms = ch.permissions_for(me)
+        ok = isinstance(ch, discord.VoiceChannel) and bool(perms.view_channel and perms.connect and perms.speak)
+        out.append({"id": str(ch.id), "name": ch.name, "members": len(ch.members), "joinable": ok})
+    return out
+
+
 class DiscordVoice:
     """The voice side of BotController, backed by discord.py."""
 
@@ -99,11 +110,23 @@ class DiscordVoice:
         g = self._guild()
         return bool(g and g.voice_client is not None and g.voice_client.is_connected())
 
+    @property
+    def channel(self):
+        g = self._guild()
+        ch = g.voice_client.channel if g and g.voice_client is not None else None
+        return (str(ch.id), ch.name) if ch is not None else (None, None)
+
+    def list_channels(self) -> list[dict]:
+        g = self._guild()
+        return describe_channels(g, g.me) if g is not None else []
+
     async def join(self, channel=None) -> bool:
         g = self._guild()
         if g is None or self.bot.follower is None:
             return False
         vc = g.voice_client
+        if isinstance(channel, str):
+            channel = g.get_channel(int(channel)) if channel.isdigit() else None
         if channel is None and self.bot.cfg.channel_id:
             channel = g.get_channel(self.bot.cfg.channel_id)
         if channel is None and vc is not None:

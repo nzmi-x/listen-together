@@ -116,7 +116,7 @@ class RoomSession:
                     pinger = asyncio.create_task(ping_loop(ws, self.follower))
                     c = self.controller
                     try:
-                        await pump(ws, self.follower, on_bot=c.handle if c else None, on_open=c.report if c else None)
+                        await pump(ws, self.follower, on_bot=c.handle if c else None, on_open=c.on_open if c else None)
                     finally:
                         pinger.cancel()
                         self.ws = None
