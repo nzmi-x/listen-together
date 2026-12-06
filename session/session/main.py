@@ -1,11 +1,14 @@
 """FastAPI session service: room registry + /ws fan-out."""
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import secrets
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -18,6 +21,8 @@ from .knock import Knocks
 from .presence import Presence
 from .room import Room
 from .store import JsonStore
+
+log = logging.getLogger("session")
 
 # Room codes: 6 chars, no vowels (can't spell words), no look-alikes.
 ALPHABET = "BCDFGHJKLMNPQRSTVWXZ23456789"
@@ -112,9 +117,39 @@ class AdmitBody(BaseModel):
     token: str = Field(min_length=1, max_length=128)
 
 
+ADVANCE_TICK_S = 0.5
+
+
 def create_app(clock: Callable[[], int] = now_ms, users_path=None) -> FastAPI:
-    app = FastAPI(title="listen-together session")
     reg = Registry(clock)
+
+    async def advance_rooms() -> None:
+        """One pass of the server clock over live rooms: Room.maybe_advance decides, this only broadcasts."""
+        for room in list(reg.rooms.values()):
+            if room.code not in reg.conns:
+                continue
+            events = room.maybe_advance(clock())
+            if events:
+                await _dispatch(reg, room, "", events)
+
+    async def advance_loop() -> None:
+        while True:
+            await asyncio.sleep(ADVANCE_TICK_S)
+            try:
+                await advance_rooms()
+            except Exception:  # one bad pass must not stop auto-advance for every room
+                log.exception("auto-advance pass failed")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        task = asyncio.create_task(advance_loop())
+        try:
+            yield
+        finally:
+            task.cancel()
+
+    app = FastAPI(title="listen-together session", lifespan=lifespan)
+    app.state.advance_rooms = advance_rooms
     store = JsonStore(users_path)
     identity = Identity(store, clock)
     friends = Friends(store, clock)

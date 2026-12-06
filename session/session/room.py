@@ -19,6 +19,7 @@ from . import protocol as p
 
 MAX_QUEUE = 500
 MAX_MEMBERS = 50
+ADVANCE_EARLY_MS = 250  # hand over this long before the end so renderers never run off the track
 
 Event = tuple[str, dict]
 
@@ -144,6 +145,24 @@ class Room:
             self.anchor_at_ms = now_ms
             return [self._timeline()]
         return [self._err("unsupported", f"unknown message {t}")]
+
+    # ---- clock-driven auto-advance ------------------------------------------
+    def maybe_advance(self, now_ms: int) -> list[Event]:
+        """Move on when the playing track is within ADVANCE_EARLY_MS of its end. Pure: no I/O, no sleeping.
+
+        Idempotent: advancing re-anchors to (0, now), so a second call at the same instant sees position 0 and
+        emits nothing. The last track ends the queue: stop frozen at the end (positionMs == durationMs).
+        Tracks with no/zero duration never advance (their end is unknown); a paused room never advances."""
+        t = self.current_track()
+        if not self.playing or t is None or not t.durationMs:
+            return []
+        raw = self.anchor_pos_ms + (now_ms - self.anchor_at_ms)  # unclamped, unlike current_position
+        if raw < t.durationMs - ADVANCE_EARLY_MS:
+            return []
+        if self.index + 1 < len(self.queue):
+            return [self._start(self.index + 1, now_ms)]
+        self.playing, self.anchor_pos_ms, self.anchor_at_ms = False, t.durationMs, now_ms
+        return [self._timeline()]
 
     # ---- membership ---------------------------------------------------------
     def _join(self, msg: dict, sender: str, now_ms: int) -> list[Event]:
