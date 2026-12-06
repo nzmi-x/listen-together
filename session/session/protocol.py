@@ -1,0 +1,164 @@
+"""Wire protocol v1: pydantic models for every message in the session plan.
+
+Field names match the plan verbatim (camelCase on the wire). `TrackRef.key` is
+the Phase 0 origin key, "<provider>:<id>" (e.g. "qobuz:9140031", "mono:1540...").
+"""
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+KEY_PATTERN = r"^[a-z0-9_-]+:[^\s:][^\s]*$"
+
+
+class _M(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TrackRef(BaseModel):
+    """Canonical track object; stored verbatim, so unknown extra fields are kept."""
+    model_config = ConfigDict(extra="allow")
+
+    key: str = Field(pattern=KEY_PATTERN, max_length=256)
+    addonBase: str = Field(min_length=1, max_length=512)
+    addonTrackId: str = Field(min_length=1, max_length=256)
+    durationMs: int = Field(ge=0)
+    title: str | None = Field(default=None, max_length=512)
+    artist: str | None = Field(default=None, max_length=512)
+    album: str | None = Field(default=None, max_length=512)
+    isrc: str | None = None
+    cover: str | None = None
+
+
+# ---- client -> server -------------------------------------------------------
+class Hello(_M):
+    type: Literal["hello"]
+    name: str = Field(default="", max_length=64)
+
+
+class QueueAdd(_M):
+    type: Literal["queue.add"]
+    tracks: list[TrackRef] = Field(max_length=100)
+
+
+class QueueRemove(_M):
+    type: Literal["queue.remove"]
+    index: int
+
+
+class Play(_M):
+    type: Literal["play"]
+    index: int
+
+
+class Pause(_M):
+    type: Literal["pause"]
+
+
+class Resume(_M):
+    type: Literal["resume"]
+
+
+class Seek(_M):
+    type: Literal["seek"]
+    positionMs: int = Field(ge=0)
+
+
+class Skip(_M):
+    type: Literal["skip"]
+
+
+class Ping(_M):
+    type: Literal["ping"]
+    t0: float
+
+
+class ClaimHost(_M):
+    type: Literal["claimHost"]
+
+
+class BotJoin(_M):
+    type: Literal["bot.join"]
+    guildId: str
+    channelId: str
+
+
+class BotLeave(_M):
+    type: Literal["bot.leave"]
+
+
+class BotVolume(_M):
+    type: Literal["bot.volume"]
+    gain: float = Field(ge=0.0, le=1.0)
+
+
+class BotMuteMusic(_M):
+    type: Literal["bot.muteMusic"]
+    muted: bool
+
+
+class LinkDiscord(_M):
+    type: Literal["link.discord"]
+    code: str
+
+
+ClientMessage = Annotated[
+    Hello | QueueAdd | QueueRemove | Play | Pause | Resume | Seek | Skip | Ping | ClaimHost
+    | BotJoin | BotLeave | BotVolume | BotMuteMusic | LinkDiscord,
+    Field(discriminator="type"),
+]
+client_message = TypeAdapter(ClientMessage)
+
+# Messages accepted by the protocol but implemented in later phases (bot renderer, pairing).
+DEFERRED = {"bot.join", "bot.leave", "bot.volume", "bot.muteMusic", "link.discord"}
+
+
+# ---- server -> client -------------------------------------------------------
+class Member(_M):
+    id: str
+    name: str
+
+
+class State(_M):
+    type: Literal["state"] = "state"
+    queue: list[TrackRef]
+    index: int
+    playing: bool
+    positionMs: int
+    at: int
+    serverTime: int
+    hostId: str | None
+    members: list[Member]
+    you: str | None = None  # the receiver's own member id
+
+
+class Track(_M):
+    type: Literal["track"] = "track"
+    track: TrackRef
+    index: int
+    at: int
+
+
+class Timeline(_M):
+    type: Literal["timeline"] = "timeline"
+    playing: bool
+    positionMs: int
+    at: int
+
+
+class Queue(_M):
+    type: Literal["queue"] = "queue"
+    queue: list[TrackRef]
+
+
+class Pong(_M):
+    type: Literal["pong"] = "pong"
+    t0: float
+    serverTime: int
+
+
+class Error(_M):
+    type: Literal["error"] = "error"
+    code: str
+    message: str

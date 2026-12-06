@@ -1,0 +1,202 @@
+"""Pure room state machine. No I/O, no clock: every call is handed `now_ms`.
+
+Timeline model (same math both renderers use):
+    position(now) = anchor_pos_ms + (now - anchor_at_ms)   while playing
+                  = anchor_pos_ms                           while paused
+Snapshots and `timeline` events expose the *anchors* (positionMs, at), not a
+position sampled at send time, so a reconnect receives the identical timeline.
+
+`apply` returns a list of events `(target, message_dict)` with target one of
+"all", "others", "sender". Failures are `error` events, never exceptions.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from pydantic import ValidationError
+
+from . import protocol as p
+
+MAX_QUEUE = 500
+MAX_MEMBERS = 50
+
+Event = tuple[str, dict]
+
+
+@dataclass
+class Member:
+    id: str
+    name: str
+
+
+@dataclass
+class Room:
+    code: str = ""
+    queue: list[p.TrackRef] = field(default_factory=list)
+    index: int = 0
+    playing: bool = False
+    anchor_pos_ms: int = 0
+    anchor_at_ms: int = 0
+    host_id: str | None = None
+    members: list[Member] = field(default_factory=list)  # join order: earliest first
+
+    # ---- reads -------------------------------------------------------------
+    def current_track(self) -> p.TrackRef | None:
+        return self.queue[self.index] if 0 <= self.index < len(self.queue) else None
+
+    def current_position(self, now_ms: int) -> int:
+        pos = self.anchor_pos_ms + (now_ms - self.anchor_at_ms) if self.playing else self.anchor_pos_ms
+        pos = max(pos, 0)
+        t = self.current_track()
+        if t is not None and t.durationMs:
+            pos = min(pos, t.durationMs)
+        return pos
+
+    def snapshot(self, now_ms: int, viewer: str | None = None) -> dict:
+        return p.State(
+            queue=self.queue, index=self.index, playing=self.playing,
+            positionMs=self.anchor_pos_ms, at=self.anchor_at_ms, serverTime=now_ms,
+            hostId=self.host_id, members=[p.Member(id=m.id, name=m.name) for m in self.members],
+            you=viewer,
+        ).model_dump()
+
+    def has_member(self, mid: str) -> bool:
+        return any(m.id == mid for m in self.members)
+
+    # ---- helpers -----------------------------------------------------------
+    def _timeline(self) -> Event:
+        return "all", p.Timeline(playing=self.playing, positionMs=self.anchor_pos_ms, at=self.anchor_at_ms).model_dump()
+
+    def _start(self, index: int, now_ms: int) -> Event:
+        self.index, self.playing = index, True
+        self.anchor_pos_ms, self.anchor_at_ms = 0, now_ms
+        return "all", p.Track(track=self.queue[index], index=index, at=now_ms).model_dump()
+
+    def _stop(self, now_ms: int) -> None:
+        self.playing, self.anchor_pos_ms, self.anchor_at_ms = False, 0, now_ms
+
+    def _state_to_all(self, now_ms: int) -> Event:
+        return "all", self.snapshot(now_ms)
+
+    @staticmethod
+    def _err(code: str, message: str) -> Event:
+        return "sender", p.Error(code=code, message=message).model_dump()
+
+    # ---- the one mutator ----------------------------------------------------
+    def apply(self, msg: dict | p.BaseModel, now_ms: int, sender: str = "") -> list[Event]:
+        if isinstance(msg, dict) and msg.get("type") in ("join", "leave"):
+            return self._join(msg, sender, now_ms) if msg["type"] == "join" else self._leave(sender, now_ms)
+        try:
+            m = p.client_message.validate_python(msg) if isinstance(msg, dict) else msg
+        except ValidationError as e:
+            return [self._err("bad_message", e.errors()[0]["msg"])]
+        if not self.has_member(sender):
+            return [self._err("not_member", "join the room first")]
+
+        t = m.type
+        if t == "hello":
+            return self._hello(m, sender, now_ms)
+        if t == "ping":
+            return [("sender", p.Pong(t0=m.t0, serverTime=now_ms).model_dump())]
+        if t == "claimHost":
+            return self._claim(sender, now_ms)
+        if t in p.DEFERRED:
+            return [self._err("unsupported", f"{t} is not available in this server version")]
+        if sender != self.host_id:
+            return [self._err("not_host", "only the host can control playback and the queue")]
+
+        if t == "queue.add":
+            if len(self.queue) + len(m.tracks) > MAX_QUEUE:
+                return [self._err("queue_full", f"queue is limited to {MAX_QUEUE} tracks")]
+            self.queue.extend(m.tracks)
+            return [("all", p.Queue(queue=self.queue).model_dump())]
+        if t == "queue.remove":
+            return self._remove(m.index, now_ms)
+        if t == "play":
+            if not 0 <= m.index < len(self.queue):
+                return [self._err("bad_index", "index out of range")]
+            return [self._start(m.index, now_ms)]
+        if t == "skip":
+            if not self.queue:
+                return [self._err("empty_queue", "nothing to skip")]
+            if self.index + 1 < len(self.queue):
+                return [self._start(self.index + 1, now_ms)]
+            self._stop(now_ms)  # ran off the end: stop on the last track
+            return [self._timeline()]
+        if self.current_track() is None:
+            return [self._err("empty_queue", "queue is empty")]
+        if t == "pause":
+            if self.playing:
+                self.anchor_pos_ms, self.anchor_at_ms = self.current_position(now_ms), now_ms
+                self.playing = False
+            return [self._timeline()]
+        if t == "resume":
+            if not self.playing:
+                self.anchor_at_ms, self.playing = now_ms, True
+            return [self._timeline()]
+        if t == "seek":
+            dur = self.current_track().durationMs
+            self.anchor_pos_ms = min(m.positionMs, dur) if dur else m.positionMs
+            self.anchor_at_ms = now_ms
+            return [self._timeline()]
+        return [self._err("unsupported", f"unknown message {t}")]
+
+    # ---- membership ---------------------------------------------------------
+    def _join(self, msg: dict, sender: str, now_ms: int) -> list[Event]:
+        name = str(msg.get("name", "")).strip()[:32] or "guest"
+        if self.has_member(sender):  # rejoin keeps seat, host role and order
+            for mem in self.members:
+                if mem.id == sender:
+                    mem.name = name
+        else:
+            if len(self.members) >= MAX_MEMBERS:
+                return [self._err("room_full", "room is full")]
+            self.members.append(Member(sender, name))
+        if self.host_id is None or not self.has_member(self.host_id):
+            self.host_id = sender
+        return [("others", self.snapshot(now_ms))]
+
+    def _leave(self, sender: str, now_ms: int) -> list[Event]:
+        if not self.has_member(sender):
+            return []
+        self.members = [m for m in self.members if m.id != sender]
+        if self.host_id == sender:
+            self.host_id = self.members[0].id if self.members else None
+        if not self.members and self.playing:  # nobody listening: freeze, queue survives
+            self.anchor_pos_ms, self.anchor_at_ms, self.playing = self.current_position(now_ms), now_ms, False
+        return [self._state_to_all(now_ms)] if self.members else []
+
+    def _hello(self, m: p.Hello, sender: str, now_ms: int) -> list[Event]:
+        out: list[Event] = []
+        name = m.name.strip()[:32]
+        for mem in self.members:
+            if mem.id == sender and name and name != mem.name:
+                mem.name = name
+                out.append(("others", self.snapshot(now_ms)))
+        return [("sender", self.snapshot(now_ms, viewer=sender)), *out]
+
+    def _claim(self, sender: str, now_ms: int) -> list[Event]:
+        if self.host_id is not None and self.has_member(self.host_id):
+            return [self._err("host_present", "room already has a host")]
+        self.host_id = sender
+        return [self._state_to_all(now_ms)]
+
+    def _remove(self, index: int, now_ms: int) -> list[Event]:
+        if not 0 <= index < len(self.queue):
+            return [self._err("bad_index", "index out of range")]
+        del self.queue[index]
+        out: list[Event] = [("all", p.Queue(queue=self.queue).model_dump())]
+        if index < self.index:
+            self.index -= 1
+        elif index == self.index:  # removed the current track
+            if self.index < len(self.queue):
+                if self.playing:
+                    out.append(self._start(self.index, now_ms))
+                else:
+                    self.anchor_pos_ms, self.anchor_at_ms = 0, now_ms
+                    out.append(self._timeline())
+            else:
+                self.index = max(len(self.queue) - 1, 0)
+                self._stop(now_ms)
+                out.append(self._timeline())
+        return out
