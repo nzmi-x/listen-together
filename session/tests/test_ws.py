@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from session.main import ALPHABET, create_app
 
-T = {"key": "qobuz:9140031", "addonBase": "http://o/addon/t", "addonTrackId": "9140031", "durationMs": 369000}
+T = {"key": "qobuz:9140031", "durationMs": 369000}
 
 
 class Clock:

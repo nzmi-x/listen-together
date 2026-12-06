@@ -5,8 +5,7 @@ from session.room import Room
 
 
 def T(i, dur=200_000):
-    return {"key": f"mono:{i}", "addonBase": "http://o/addon/t", "addonTrackId": str(i), "durationMs": dur,
-            "title": f"t{i}"}
+    return {"key": f"mono:{i}", "durationMs": dur, "title": f"t{i}"}
 
 
 def room(n=3, members=("a", "b")):
@@ -86,19 +85,30 @@ def test_queue_errors():
     r = room()
     assert r.apply({"type": "queue.remove", "index": 9}, 0, "a")[0][1]["code"] == "bad_index"
     assert r.apply({"type": "play", "index": -1}, 0, "a")[0][1]["code"] == "bad_index"
-    bad = {"key": "nocolon", "addonBase": "x", "addonTrackId": "1", "durationMs": 1}
+    bad = {"key": "nocolon", "durationMs": 1}
     assert r.apply({"type": "queue.add", "tracks": [bad]}, 0, "a")[0][1]["code"] == "bad_message"
     empty = room(n=0)
     assert empty.apply({"type": "pause"}, 0, "a")[0][1]["code"] == "empty_queue"
     assert empty.apply({"type": "skip"}, 0, "a")[0][1]["code"] == "empty_queue"
 
 
-def test_trackref_requires_key_addonBase_addonTrackId_durationMs():
-    for missing in ("key", "addonBase", "addonTrackId", "durationMs"):
-        d = T(1)
-        del d[missing]
+def test_trackref_key_is_the_whole_reference():
+    with pytest.raises(Exception):
+        p.TrackRef()  # key required
+    for bad in ("nocolon", ":x", "UP:1", "mono:"):
         with pytest.raises(Exception):
-            p.TrackRef(**d)
+            p.TrackRef(key=bad)
+    ref = p.TrackRef(key="qobuz:9140031")  # from an origin search result: nothing else needed
+    assert ref.durationMs is None and not hasattr(ref, "addonBase")
+    assert p.TrackRef(key="mono:a:b").key == "mono:a:b"
+
+
+def test_track_without_duration_plays_and_seeks_unclamped():
+    r = room(n=0)
+    r.apply({"type": "queue.add", "tracks": [{"key": "mono:1"}]}, 0, "a")
+    r.apply({"type": "play", "index": 0}, 0, "a")
+    r.apply({"type": "seek", "positionMs": 10**7}, 0, "a")
+    assert r.current_position(1_000) == 10**7 + 1_000
 
 
 def test_track_stored_verbatim_with_extras():

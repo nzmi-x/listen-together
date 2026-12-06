@@ -1,6 +1,7 @@
 """Wire protocol v1: pydantic models for every message in the session plan.
 
-Field names match the plan verbatim (camelCase on the wire). `TrackRef.key` is
+Field names match the plan verbatim (camelCase on the wire), except TrackRef, which
+dropped addonBase/addonTrackId (the origin resolves by key). `TrackRef.key` is
 the Phase 0 origin key, "<provider>:<id>" (e.g. "qobuz:9140031", "mono:1540...").
 """
 from __future__ import annotations
@@ -9,7 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-KEY_PATTERN = r"^[a-z0-9_-]+:[^\s:][^\s]*$"
+KEY_PATTERN = r"^[a-z0-9_-]+:.+$"
 
 
 class _M(BaseModel):
@@ -17,13 +18,14 @@ class _M(BaseModel):
 
 
 class TrackRef(BaseModel):
-    """Canonical track object; stored verbatim, so unknown extra fields are kept."""
+    """Canonical track object; stored verbatim, so unknown extra fields are kept.
+
+    `key` is the whole reference: the origin owns resolution, so no addon fields.
+    """
     model_config = ConfigDict(extra="allow")
 
     key: str = Field(pattern=KEY_PATTERN, max_length=256)
-    addonBase: str = Field(min_length=1, max_length=512)
-    addonTrackId: str = Field(min_length=1, max_length=256)
-    durationMs: int = Field(ge=0)
+    durationMs: int | None = Field(default=None, ge=0)
     title: str | None = Field(default=None, max_length=512)
     artist: str | None = Field(default=None, max_length=512)
     album: str | None = Field(default=None, max_length=512)
