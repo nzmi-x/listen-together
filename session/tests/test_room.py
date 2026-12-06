@@ -190,3 +190,16 @@ def test_reconnect_returns_identical_timeline():
 def test_snapshot_validates_against_protocol_model():
     s = room().snapshot(10, viewer="a")
     assert p.State.model_validate(s).you == "a"
+
+
+def test_join_and_leave_events_target_everyone_including_the_joiner():
+    r = Room(code="X")
+    ev = r.apply({"type": "join", "name": "A"}, 0, "a")
+    assert [(t, m["type"]) for t, m in ev] == [("all", "state")] and ev[0][1]["name"] == "A"
+    ev = r.apply({"type": "join", "name": "B"}, 1, "b")
+    assert ev[0][0] == "all" and [m["name"] for m in ev[0][1]["members"]] == ["A", "B"]
+    ev = r.apply({"type": "join", "name": "B2"}, 2, "b")  # same-seat rejoin is a broadcast too
+    assert ev[0][0] == "all" and [m["name"] for m in ev[0][1]["members"]] == ["A", "B2"]
+    ev = r.apply({"type": "leave"}, 3, "b")
+    assert ev[0][0] == "all" and [m["name"] for m in ev[0][1]["members"]] == ["A"]
+    assert r.snapshot(4)["hostName"] == "A"

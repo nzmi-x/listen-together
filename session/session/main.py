@@ -347,7 +347,7 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None) -> FastAPI:
                 except (ValueError, AssertionError):
                     await _send(ws, p.Error(code="bad_message", message="expected a JSON object").model_dump())
                     continue
-                if uid and msg.get("type") == "ping" and isinstance(msg.get("t0"), (int, float)):
+                if uid:  # any well-formed frame proves the client is alive, not only `ping`
                     presence.touch(uid, sid, clock())
                 if msg.get("type") == "knockAnswer":
                     try:

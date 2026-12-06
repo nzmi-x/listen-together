@@ -417,3 +417,35 @@ def test_default_name_comes_from_identity(world):
         ws.send_json({"type": "hello"})
         s = ws.receive_json()
         assert [m["name"] for m in s["members"]] == ["Naz"]
+
+
+# ---- presence from a room socket alone ------------------------------------------------------
+def test_room_socket_alone_is_online_and_listening_without_a_lobby_socket(world):
+    host, guest = world.user("Host"), world.user("Guest")
+    world.befriend(host, guest)
+    assert world.friends(guest)[host["userId"]]["online"] is False
+    ctx, ws, code = setup_room(world, host)  # only a room socket; no lobby socket exists
+    with ctx:
+        assert world.app.state.presence.sockets.keys() == {host["userId"]}
+        row = world.friends(guest)[host["userId"]]
+        assert row["online"] is True
+        assert row["listening"]["roomCode"] == code and row["listening"]["title"] == "Weird Fishes"
+    row = world.friends(guest)[host["userId"]]
+    assert row["online"] is False and row["listening"] is None  # leaving the room clears both
+
+
+def test_any_frame_on_a_room_socket_keeps_presence_fresh(world):
+    host, guest = world.user("Host"), world.user("Guest")
+    world.befriend(host, guest)
+    ctx, ws, code = setup_room(world, host)
+    with ctx:
+        for _ in range(4):  # a busy client that never sends `ping`: queue/seek traffic is enough
+            world.clock.t += 60_000
+            ws.send_json({"type": "pause"})
+            ws.send_json({"type": "resume"})
+            ws.send_json({"type": "hello"})  # round trip (no ping) so the frames are processed
+            while ws.receive_json()["type"] != "state":
+                pass
+            assert world.friends(guest)[host["userId"]]["online"] is True
+        world.clock.t += 91_000  # silent for > 90 s: stale
+        assert world.friends(guest)[host["userId"]]["online"] is False

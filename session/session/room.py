@@ -7,7 +7,7 @@ Snapshots and `timeline` events expose the *anchors* (positionMs, at), not a
 position sampled at send time, so a reconnect receives the identical timeline.
 
 `apply` returns a list of events `(target, message_dict)` with target one of
-"all", "others", "sender". Failures are `error` events, never exceptions.
+"all" (every member, sender included), "others", "sender". Failures are `error` events, never exceptions.
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ class Member:
 @dataclass
 class Room:
     code: str = ""
+    name: str = ""  # room label: the display name of whoever opened it (first joiner)
     queue: list[p.TrackRef] = field(default_factory=list)
     index: int = 0
     playing: bool = False
@@ -57,8 +58,11 @@ class Room:
             queue=self.queue, index=self.index, playing=self.playing,
             positionMs=self.anchor_pos_ms, at=self.anchor_at_ms, serverTime=now_ms,
             hostId=self.host_id, members=[p.Member(id=m.id, name=m.name) for m in self.members],
-            you=viewer,
+            you=viewer, name=self.name or None, hostName=self._host_name(),
         ).model_dump()
+
+    def _host_name(self) -> str | None:
+        return next((m.name for m in self.members if m.id == self.host_id), None)
 
     def has_member(self, mid: str) -> bool:
         return any(m.id == mid for m in self.members)
@@ -154,7 +158,10 @@ class Room:
             self.members.append(Member(sender, name))
         if self.host_id is None or not self.has_member(self.host_id):
             self.host_id = sender
-        return [("others", self.snapshot(now_ms))]
+        if not self.name:
+            self.name = name
+        # Everyone, the joiner included: members must be live on every device.
+        return [("all", self.snapshot(now_ms))]
 
     def _leave(self, sender: str, now_ms: int) -> list[Event]:
         if not self.has_member(sender):

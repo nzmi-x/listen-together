@@ -154,16 +154,17 @@ def test_host_leaves_and_earliest_member_is_promoted(env):
     c, _, _ = env
     code = new_room(c)
     with c.websocket_connect(f"/ws?room={code}&name=A") as a, c.websocket_connect(f"/ws?room={code}&name=B") as b:
-        b.send_json({"type": "hello"})
-        bs = drain_until(b, "state")
+        bs = fresh_state(b)
+        assert [m["name"] for m in bs["members"]] == ["A", "B"]
         a.close()
-        s = drain_until(b, "state")
+        s = drain_until(b, "state")  # leave broadcast
         assert s["hostId"] == bs["you"] and [m["name"] for m in s["members"]] == ["B"]
 
 
 def test_garbage_frames_do_not_kill_connection(env):
     c, _, _ = env
     with c.websocket_connect("/ws?room=new") as ws:
+        assert ws.receive_json()["type"] == "state"  # the join broadcast reaches the joiner too
         ws.send_text("not json")
         assert ws.receive_json()["code"] == "bad_message"
         ws.send_text("[1]")
@@ -172,3 +173,77 @@ def test_garbage_frames_do_not_kill_connection(env):
         assert ws.receive_json()["code"] == "bad_message"
         ws.send_json({"type": "hello"})
         assert ws.receive_json()["type"] == "state"
+
+
+# ---- live member list ---------------------------------------------------------------------
+def names(s):
+    return [m["name"] for m in s["members"]]
+
+
+def test_two_clients_see_two_members_after_join_and_one_after_leave(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=Ann") as a:
+        s = a.receive_json()  # joiner sees itself at once, without sending hello
+        assert s["type"] == "state" and names(s) == ["Ann"] and s["you"] == s["hostId"]
+        with c.websocket_connect(f"/ws?room={code}&name=Bob") as b:
+            sb = b.receive_json()  # the joiner sees BOTH members in its own first state
+            assert sb["type"] == "state" and names(sb) == ["Ann", "Bob"]
+            sa = a.receive_json()  # existing member learns about the newcomer
+            assert sa["type"] == "state" and names(sa) == ["Ann", "Bob"]
+            # same snapshot, but each recipient gets its own member id in `you`
+            assert sa["you"] == s["you"] and sb["you"] != sa["you"]
+            assert {m["id"] for m in sa["members"]} == {sa["you"], sb["you"]}
+            assert {k: v for k, v in sa.items() if k != "you"} == {k: v for k, v in sb.items() if k != "you"}
+        left = a.receive_json()  # Bob disconnects -> broadcast to the remaining member
+        assert left["type"] == "state" and names(left) == ["Ann"] and left["you"] == s["you"]
+
+
+def test_three_members_every_join_and_leave_reaches_everyone(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=A") as a, c.websocket_connect(f"/ws?room={code}&name=B") as b:
+        with c.websocket_connect(f"/ws?room={code}&name=C") as cc:
+            assert names(cc.receive_json()) == ["A", "B", "C"]
+            for ws in (a, b):
+                last = None
+                while True:  # drain to the newest state
+                    last = ws.receive_json()
+                    if names(last) == ["A", "B", "C"]:
+                        break
+                assert last["type"] == "state"
+        assert names(drain_until(a, "state")) == ["A", "B"]
+        assert names(drain_until(b, "state")) == ["A", "B"]
+
+
+def test_state_has_room_name_and_host_name(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=Naz") as a:
+        s = a.receive_json()
+        assert s["name"] == "Naz" and s["hostName"] == "Naz"
+        with c.websocket_connect(f"/ws?room={code}&name=Guest") as b:
+            sb = b.receive_json()
+            assert sb["name"] == "Naz" and sb["hostName"] == "Naz"  # a guest sees the room's labels
+            a.close()
+            left = drain_until(b, "state")
+            assert left["hostName"] == "Guest" and left["name"] == "Naz"  # label stays, host moves on
+
+
+def test_state_without_names_stays_valid_for_old_clients():
+    from session import protocol as p
+    from session.room import Room
+    r = Room(code="X")
+    s = r.snapshot(5)
+    assert s["name"] is None and s["hostName"] is None  # empty room: optional fields are just null
+    p.State.model_validate({k: v for k, v in s.items() if k not in ("name", "hostName")})  # old payload shape
+
+
+def test_rename_via_hello_updates_host_name(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=guest") as a:
+        a.receive_json()
+        a.send_json({"type": "hello", "name": "Naz"})
+        s = drain_until(a, "state")
+        assert s["hostName"] == "Naz" and s["name"] == "guest"  # label is fixed at open, host name is live

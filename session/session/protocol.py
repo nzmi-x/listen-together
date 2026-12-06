@@ -142,6 +142,8 @@ class State(_M):
     hostId: str | None
     members: list[Member]
     you: str | None = None  # the receiver's own member id
+    name: str | None = None      # room label: display name of whoever opened the room
+    hostName: str | None = None  # display name of the current host
 
 
 class Track(_M):
