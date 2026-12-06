@@ -11,6 +11,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from . import flac
+from .ingest import IngestRequest, Ingestor
 from .resolver import Resolver, Track
 
 _FORWARD = ("content-range", "content-length", "accept-ranges", "etag", "last-modified")
@@ -18,7 +19,7 @@ _MIME = {"flac": "audio/flac", "mp4": "audio/mp4"}
 
 
 def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: str | None = None,
-               cache=None) -> FastAPI:
+               cache=None, library=None) -> FastAPI:
     token = token or os.environ.get("LISTEN_TOKEN") or "dev"
     state: dict = {"client": client, "resolver": resolver, "verdicts": {}}
 
@@ -40,6 +41,9 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
 
     app = FastAPI(title="listen-together origin", lifespan=lifespan)
     app.state.cache = cache
+    app.state.library = library
+    if cache is not None and library is not None:
+        cache.protected = library.digests  # library copies are never LRU-evicted
     app.state.stats = {"cache_hits": 0, "cache_misses": 0}
     inflight: set[str] = set()
 
@@ -161,10 +165,54 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         return StreamingResponse(up.aiter_bytes(), status_code=up.status_code, headers=headers,
                                  media_type=ctype, background=tasks)
 
+    def ingestor() -> Ingestor:
+        if cache is None or library is None:
+            raise HTTPException(501, "library disabled")
+        if "ingestor" not in state:
+            state["ingestor"] = Ingestor(res(), cache, library, http())
+        return state["ingestor"]
+
+    @app.post("/addon/{t}/ingest")
+    async def ingest(t: str, body: IngestRequest):
+        auth(t)
+        code, out = await ingestor().ingest(body)
+        return JSONResponse(out, status_code=code)
+
+    @app.get("/addon/{t}/library")
+    async def library_list(t: str):
+        auth(t)
+        ingestor()
+        entries = [{"key": k, **{f: e[f] for f in ("digest", "quality", "source", "at", "lossy")}}
+                   for k, e in sorted(library.all().items())]
+        return {"entries": entries}
+
+    @app.api_route("/addon/{t}/library/{key:path}", methods=["GET", "HEAD"])
+    async def library_file(t: str, key: str):
+        auth(t)
+        ingestor()
+        e = library.get(key)
+        path = cache.blob(e["digest"]) if e else None
+        if path is None:
+            raise HTTPException(404, "not in library")
+        if e["lossy"]:  # audio/flac is only ever claimed for verified lossless copies
+            with path.open("rb") as fh:
+                ctype = _MIME.get(flac.sniff(fh.read(16)), "application/octet-stream")
+            ctype = "application/octet-stream" if ctype == "audio/flac" else ctype
+        else:
+            ctype = "audio/flac"
+        return FileResponse(path, media_type=ctype, headers={"Cache-Control": "private, max-age=60"})
+
+    @app.post("/addon/{t}/upgrade/{key:path}")
+    async def upgrade(t: str, key: str):
+        auth(t)
+        code, out = await ingestor().upgrade(key)
+        return JSONResponse(out, status_code=code)
+
     return app
 
 
 def factory() -> FastAPI:
     """uvicorn --factory origin.app:factory"""
     from .cache import Cache
-    return create_app(cache=Cache())
+    from .library import Library
+    return create_app(cache=Cache(), library=Library())

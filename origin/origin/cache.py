@@ -6,6 +6,8 @@ import json
 import os
 import threading
 import time
+import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -32,6 +34,8 @@ class Cache:
         self.blobs.mkdir(parents=True, exist_ok=True)
         self._index_path = self.root / "index.json"
         self._lock = threading.Lock()
+        # digests that eviction must never delete (the library registers its own here)
+        self.protected: Callable[[], set[str]] = lambda: set()
         self._index: dict[str, str] = {}
         if self._index_path.exists():
             try:
@@ -77,19 +81,61 @@ class Cache:
             self._save()
         return p
 
-    def _evict(self, keep: str) -> None:
+    def _evict(self, keep: str | None) -> None:
         files = sorted((f for f in self.blobs.iterdir() if f.is_file() and f.suffix != ".part"),
                        key=lambda f: f.stat().st_mtime)
         total = sum(f.stat().st_size for f in files)
+        protected = self.protected()
         for f in files:
             if total <= self.max_bytes:
                 break
-            if f.name == keep:
+            if f.name == keep or f.name in protected:
                 continue
             total -= f.stat().st_size
             f.unlink(missing_ok=True)
         live = {f.name for f in self.blobs.iterdir()}
         self._index = {k: d for k, d in self._index.items() if d in live}
+
+    def blob(self, digest: str) -> Path | None:
+        """Path of a blob by content digest (touches it for LRU), or None."""
+        p = self.blobs / digest
+        if not p.is_file():
+            return None
+        os.utime(p, (time.time(), time.time()))
+        return p
+
+    def trim(self) -> None:
+        """Evict down to the ceiling now (protected blobs are skipped, so size may stay above it)."""
+        with self._lock:
+            self._evict(keep=None)
+            self._save()
+
+    async def download(self, url: str, headers: dict[str, str] | None = None, *,
+                       client: httpx.AsyncClient | None = None) -> tuple[str, Path]:
+        """Stream `url` into the blob store; returns (sha256 digest, path). No index entry, no eviction.
+
+        Raises httpx.HTTPError on failure; the partial file is removed."""
+        own = client is None
+        http = client or httpx.AsyncClient(follow_redirects=True, timeout=60)
+        tmp = self.blobs / f".dl-{uuid.uuid4().hex}.part"
+        h = hashlib.sha256()
+        try:
+            with tmp.open("wb") as fh:
+                async with http.stream("GET", url, headers=headers or {}) as r:
+                    r.raise_for_status()
+                    async for chunk in r.aiter_bytes(256 * 1024):
+                        h.update(chunk)
+                        fh.write(chunk)
+            digest = h.hexdigest()
+            dest = self.blobs / digest
+            os.replace(tmp, dest)  # same content, same name: replacing is a no-op in effect
+            return digest, dest
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        finally:
+            if own:
+                await http.aclose()
 
     async def prefetch(self, track, resolver, *, client: httpx.AsyncClient | None = None) -> Path | None:
         """Download the full file for `track` if it is verified FLAC; return its cache path."""

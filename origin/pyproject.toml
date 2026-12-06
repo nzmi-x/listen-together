@@ -11,4 +11,6 @@ dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+addopts = "-m 'not network'"
+markers = ["network: hits real upstreams; run with -m network"]
 pythonpath = ["."]

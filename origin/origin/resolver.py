@@ -109,6 +109,44 @@ class MonochromeProvider:
         return Resolved(url=f"{self.base}/track/{id}", headers={})
 
 
+DURATION_TOLERANCE_MS = 2000
+
+
+def match_candidates(tracks: list[Track], *, duration_ms: int, title: str = "", isrc: str | None = None,
+                     tol: int = DURATION_TOLERANCE_MS) -> list[Track]:
+    """Keep only tracks within `tol` ms of `duration_ms` (and, if both sides know an ISRC, equal ISRC).
+
+    Ordered: exact (case-insensitive) title first, then smallest duration difference."""
+    norm = lambda x: " ".join(x.casefold().split())  # noqa: E731
+    keep = []
+    for t in tracks:
+        if abs(t.duration_ms - duration_ms) > tol:
+            continue
+        if isrc and t.isrc and t.isrc.upper() != isrc.upper():
+            continue
+        keep.append(t)
+    return sorted(keep, key=lambda t: (norm(t.title) != norm(title) if title else False,
+                                       abs(t.duration_ms - duration_ms)))
+
+
+async def find_candidates(resolver, *, isrc: str | None, title: str, artist: str,
+                          duration_ms: int) -> list[tuple[str, list[Track]]]:
+    """Candidate groups in resolution order: (a) ISRC, (b) title+artist; both duration-gated.
+
+    `resolver` only needs `search_primary(q)`."""
+    groups = []
+    if isrc:
+        c = match_candidates(await resolver.search_primary(isrc), duration_ms=duration_ms, title=title, isrc=isrc)
+        if c:
+            groups.append(("isrc", c))
+    if title and artist:
+        c = match_candidates(await resolver.search_primary(f"{artist} {title}"), duration_ms=duration_ms,
+                             title=title, isrc=isrc)
+        if c:
+            groups.append(("title", c))
+    return groups
+
+
 class Resolver:
     """Tries providers in order; first provider with results (or a working stream) wins."""
 
@@ -129,6 +167,14 @@ class Resolver:
             if tracks:
                 return tracks
         return []
+
+    async def search_primary(self, q: str) -> list[Track]:
+        """Search only the primary (Qobuz/Arcod) provider; errors yield []."""
+        try:
+            return await self.providers[0].search(q)
+        except (httpx.HTTPError, ValueError, KeyError) as e:
+            log.warning("primary search failed: %s", e)
+            return []
 
     async def resolve(self, key: str) -> Resolved:
         prefix, _, id = key.partition(":")
