@@ -34,7 +34,7 @@ async def test_track_event_and_timeline_seek_each_trigger_exactly_one_restart_ov
     ws = Steps([])
     await pump(ws, rig.f)
 
-    assert ws.sent == [{"type": "hello", "name": "MeloDJ"}]
+    assert ws.sent == [{"type": "hello", "name": "Naz Music"}]
     assert seen["after_state"] == 0                                   # nothing playing -> no ffmpeg
     assert seen["after_track"] == (1, [None])                         # exactly one restart, no -ss at 0
     assert seen["after_seek"] == (2, [None, "42.5"])                  # exactly one more, at the seek position
@@ -257,11 +257,11 @@ async def test_pong_refines_the_clock(rig):
 
 # ---- plumbing: urls, ids, resolver ------------------------------------------------------------------------------------------
 def test_ws_url_and_client_id():
-    u = ws_url("https://listen.tinymong.dev", "BCDFGH", "dj-abcd1234")
-    assert u == "wss://listen.tinymong.dev/ws?room=BCDFGH&name=MeloDJ&client=dj-abcd1234"
+    u = ws_url("https://listen.tinymong.dev", "BCDFGH", "naz-music-abcd1234")
+    assert u == "wss://listen.tinymong.dev/ws?room=BCDFGH&name=Naz+Music&client=naz-music-abcd1234"
     assert ws_url("http://localhost:8100/", "X2", "c").startswith("ws://localhost:8100/ws?room=X2")
     a, b = new_client_id(), new_client_id()
-    assert a.startswith("dj-") and a != b and len(a) == len("dj-") + 8
+    assert a.startswith("naz-music-") and a != b and len(a) == len("naz-music-") + 8
 
 
 async def test_resolver_hits_origin_stream_endpoint_and_parses_it():

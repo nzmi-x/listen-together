@@ -1,14 +1,14 @@
-# Melo DJ
+# Naz Music
 
 A standalone Discord music bot that renders a **Listen Together** room into a voice channel. It is a separate
 bot application and a separate process: it contains no agent code and shares nothing with the Hermes gateway.
 
 ```
-Listen Together room (session service)  --ws-->  Melo DJ  --ffmpeg-->  Discord voice (Opus, DAVE/E2EE)
+Listen Together room (session service)  --ws-->  Naz Music  --ffmpeg-->  Discord voice (Opus, DAVE/E2EE)
 origin (/stream/<key> -> signed FLAC URL)  <--http--
 ```
 
-It joins the room as a passive listener named `MeloDJ`, follows `state` / `track` / `timeline` / `queue`
+It joins the room as a passive listener named `Naz Music` (client id `naz-music-<random>`), follows `state` / `track` / `timeline` / `queue`
 events, resolves the current track through the origin, decodes it with ffmpeg and keeps the pipe within
 300 ms of the room clock (restarting ffmpeg at the room position on a new track, seek or resume).
 
@@ -23,7 +23,7 @@ events, resolves the current track through the origin, decodes it with ffmpeg an
 
 ## 1. Create the bot in the Discord Developer Portal
 
-1. Open <https://discord.com/developers/applications> and click **New Application**. Name it `Melo DJ`
+1. Open <https://discord.com/developers/applications> and click **New Application**. Name it `Naz Music`
    and accept the terms.
 2. Copy the **Application ID** from *General Information* (you need it for the invite URL).
 3. Open the **Bot** tab.
@@ -52,12 +52,12 @@ events, resolves the current track through the origin, decodes it with ffmpeg an
 
 ## 3. Configure
 
-Create `~/.config/melo-dj/env` and lock it down (it holds the bot token):
+Create `~/.config/naz-music/env` and lock it down (it holds the bot token):
 
 ```sh
-mkdir -p ~/.config/melo-dj
-install -m 600 /dev/null ~/.config/melo-dj/env
-$EDITOR ~/.config/melo-dj/env
+mkdir -p ~/.config/naz-music
+install -m 600 /dev/null ~/.config/naz-music/env
+$EDITOR ~/.config/naz-music/env
 ```
 
 ```ini
@@ -77,7 +77,7 @@ token, so it is secret too. Neither value is ever logged: the startup line print
 ```sh
 cd dj
 uv sync
-set -a; . ~/.config/melo-dj/env; set +a
+set -a; . ~/.config/naz-music/env; set +a
 uv run python -m dj          # foreground, for a first test
 ```
 
@@ -85,20 +85,20 @@ As a systemd **user** service:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-cp melo-dj.service ~/.config/systemd/user/
+cp naz-music.service ~/.config/systemd/user/
 # edit WorkingDirectory= if the repo is not at ~/Documents/listen-together
 systemctl --user daemon-reload
-systemctl --user enable --now melo-dj
+systemctl --user enable --now naz-music
 loginctl enable-linger "$USER"      # keep it running after you log out
-journalctl --user -u melo-dj -f     # one line per state change: track, position, target, drift
+journalctl --user -u naz-music -f     # one line per state change: track, position, target, drift
 ```
 
 Journal lines look like:
 
 ```
-INFO [melo-dj] melo-dj.follower: track track=qobuz:8767428 playing=True position=0ms target=0ms drift=n/a vol=80%
-INFO [melo-dj] melo-dj.follower: restart reason=track track=qobuz:8767428 start=600ms (target=12ms lead=600ms)
-INFO [melo-dj] melo-dj.follower: tick track=qobuz:8767428 playing=True position=0ms target=18432ms drift=+12ms vol=80%
+INFO [naz-music] naz-music.follower: track track=qobuz:8767428 playing=True position=0ms target=0ms drift=n/a vol=80%
+INFO [naz-music] naz-music.follower: restart reason=track track=qobuz:8767428 start=600ms (target=12ms lead=600ms)
+INFO [naz-music] naz-music.follower: tick track=qobuz:8767428 playing=True position=0ms target=18432ms drift=+12ms vol=80%
 ```
 
 ## Behaviour notes

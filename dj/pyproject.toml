@@ -1,5 +1,5 @@
 [project]
-name = "melo-dj"
+name = "naz-music"
 version = "0.1.0"
 description = "Discord voice bot that renders a Listen Together room (standalone, no agent code)"
 requires-python = ">=3.13,<3.14"

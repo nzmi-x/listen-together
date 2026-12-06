@@ -1,8 +1,8 @@
-# systemd USER unit. Install:  mkdir -p ~/.config/systemd/user && cp melo-dj.service ~/.config/systemd/user/
-# then:  systemctl --user daemon-reload && systemctl --user enable --now melo-dj
+# systemd USER unit. Install:  mkdir -p ~/.config/systemd/user && cp naz-music.service ~/.config/systemd/user/
+# then:  systemctl --user daemon-reload && systemctl --user enable --now naz-music
 # (run `loginctl enable-linger $USER` once so it keeps running when you are logged out)
 [Unit]
-Description=Melo DJ (Discord voice renderer for Listen Together rooms)
+Description=Naz Music (Discord voice renderer for Listen Together rooms)
 After=network-online.target
 Wants=network-online.target
 
@@ -10,12 +10,12 @@ Wants=network-online.target
 Type=simple
 # Adjust to where this repo lives. %h is your home directory.
 WorkingDirectory=%h/Documents/listen-together/dj
-EnvironmentFile=%h/.config/melo-dj/env
+EnvironmentFile=%h/.config/naz-music/env
 ExecStart=/usr/bin/uv run --frozen python -m dj
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
-# stdout/stderr go to the journal:  journalctl --user -u melo-dj -f
+# stdout/stderr go to the journal:  journalctl --user -u naz-music -f
 
 [Install]
 WantedBy=default.target
