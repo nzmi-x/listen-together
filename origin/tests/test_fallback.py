@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 
 import httpx
@@ -331,7 +332,12 @@ async def test_real_qobuz_8767428_is_served_via_monochrome_and_is_real_flac():
         got = await r.resolve("qobuz:8767428")
         print("served by", got.provider, got.key, got.url)
         assert got.provider == "mono"
-        v = await flac.verify(got.url, got.headers, client=http)
+        for attempt in range(4):  # Monochrome intermittently hangs/times out; the resolve above is what is under test
+            v = await flac.verify(got.url, got.headers, client=http)
+            if v.ok:
+                break
+            print(f"verify attempt {attempt + 1} failed ({v.format}); retrying")
+            await asyncio.sleep(3)
         assert v.ok and v.format == "flac"
         print("fallback bits:", v.info.bit_depth, "/", v.info.sample_rate)
         # Measured 2026-12-07: Monochrome serves this one as 24/44.1, not CD 16/44.1. Assert "at least CD".
