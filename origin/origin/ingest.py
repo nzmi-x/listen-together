@@ -101,6 +101,10 @@ class Ingestor:
     async def ingest(self, req: IngestRequest) -> tuple[int, dict]:
         meta = {"isrc": req.isrc, "title": req.title, "artist": req.artist, "album": req.album,
                 "durationMs": req.durationMs}
+        if req.key and ":" in req.key:  # remember what this key is, so provider fallback works for it later
+            prov, _, tid = req.key.partition(":")
+            self.resolver.remember(Track(key=req.key, provider=prov, id=tid, title=req.title, artist=req.artist,
+                                         album=req.album, duration_ms=req.durationMs, isrc=req.isrc))
         if req.key and (e := self.library.get(req.key)) and not e["lossy"]:
             return 200, {"status": "exists", "quality": e["quality"], "key": req.key}
         lock = req.key or f"{req.artist}|{req.title}"

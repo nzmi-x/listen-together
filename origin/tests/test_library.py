@@ -26,6 +26,10 @@ class StubResolver:
         self.searches: dict[str, list[Track]] = {}
         self.files: dict[str, str] = {}
         self.queries: list[str] = []
+        self.remembered: list[Track] = []
+
+    def remember(self, *tracks):
+        self.remembered.extend(tracks)
 
     async def search_primary(self, q):
         self.queries.append(q)

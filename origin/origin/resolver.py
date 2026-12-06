@@ -218,9 +218,10 @@ def why(e: Exception) -> str:
 class Resolver:
     """Tries providers in order; first provider with results (or a working stream) wins."""
 
-    def __init__(self, providers: list[Provider], clock=time.monotonic):
+    def __init__(self, providers: list[Provider], clock=time.monotonic, index=None):
         self.providers = providers
         self.clock = clock
+        self.index = index  # optional persistent TrackIndex: key -> metadata, survives restarts
         self.meta: OrderedDict[str, Track] = OrderedDict()   # key -> metadata seen in searches / hints
         self._served: dict[str, tuple[str, str, float]] = {}  # key -> (provider, its id, when) that worked
 
@@ -231,10 +232,15 @@ class Resolver:
             self.meta.move_to_end(t.key)
         while len(self.meta) > META_MAX:
             self.meta.popitem(last=False)
+        if self.index is not None:
+            self.index.put(*tracks)
+
+    def known(self, key: str) -> Track | None:
+        return self.meta.get(key) or (self.index.get(key) if self.index is not None else None)
 
     @classmethod
-    def default(cls, client: httpx.AsyncClient) -> "Resolver":
-        return cls([ArcodProvider(client), MonochromeProvider(client)])
+    def default(cls, client: httpx.AsyncClient, index=None) -> "Resolver":
+        return cls([ArcodProvider(client), MonochromeProvider(client)], index=index)
 
     async def search(self, q: str) -> list[Track]:
         for p in self.providers:
@@ -311,7 +317,7 @@ class Resolver:
                 tried.append({"provider": named.name, "error": why(e)})
                 log.info("%s cannot serve %s (%s); trying other providers", named.name, key, why(e))
 
-        meta = self.meta.get(key)
+        meta = self.known(key)
         if meta is None:
             tried.append({"provider": "*", "error": "no title/artist/duration known for fallback search"})
             raise NoProvider(key, tried)

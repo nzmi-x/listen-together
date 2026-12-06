@@ -19,7 +19,7 @@ _MIME = {"flac": "audio/flac", "mp4": "audio/mp4", "mp3": "audio/mpeg", "ogg": "
 
 
 def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: str | None = None,
-               cache=None, library=None) -> FastAPI:
+               cache=None, library=None, index=None) -> FastAPI:
     token = token or os.environ.get("LISTEN_TOKEN") or "dev"
     state: dict = {"client": client, "resolver": resolver, "verdicts": {}}
 
@@ -30,7 +30,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
 
     def res() -> Resolver:
         if state["resolver"] is None:
-            state["resolver"] = Resolver.default(http())
+            state["resolver"] = Resolver.default(http(), index=index)
         return state["resolver"]
 
     @asynccontextmanager
@@ -231,4 +231,6 @@ def factory() -> FastAPI:
     """uvicorn --factory origin.app:factory"""
     from .cache import Cache
     from .library import Library
-    return create_app(cache=Cache(), library=Library())
+    from .tracks import TrackIndex, default_path
+    library = Library()
+    return create_app(cache=Cache(), library=library, index=TrackIndex(default_path(library.path)))
