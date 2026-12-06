@@ -104,6 +104,8 @@ async def _dispatch(reg: Registry, room: Room, sender: str, events: list) -> Non
             ids, to_bot = list(conns), False
         elif target == "bot":
             ids, to_bot = [], True
+        elif target == "host":
+            ids, to_bot = [room.host_id] if room.host_id else [], False
         else:
             ids, to_bot = list(conns), True
         for i in ids:
@@ -463,16 +465,22 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
                     await _send(ws, p.Pong(t0=msg["t0"], serverTime=clock()).model_dump())
                 elif kind == "hello":
                     await _send(ws, r.snapshot(clock()))
-                elif kind == "bot.state":
+                elif kind in ("bot.state", "bot.channels", "error"):
                     try:
                         m = p.renderer_message.validate_python(msg)
                     except ValidationError as e:
                         await _send(ws, p.Error(code="bad_message", message=e.errors()[0]["msg"]).model_dump())
                         continue
-                    await _dispatch(reg, r, "", r.bot_report(m, clock()))
+                    if isinstance(m, p.BotState):
+                        events = r.bot_report(m, clock())
+                    elif isinstance(m, p.BotChannels):
+                        events = r.bot_channels(m, clock())
+                    else:  # the bot refused a command: tell the host who sent it
+                        events = [("host", p.Error(code=m.code, message=m.message).model_dump())]
+                    await _dispatch(reg, r, "", events)
                 else:
                     await _send(ws, p.Error(code="unsupported",
-                                            message="renderer sockets accept hello, ping and bot.state").model_dump())
+                                            message="renderer sockets accept hello, ping, bot.state, bot.channels and error").model_dump())
         except WebSocketDisconnect:
             pass
         finally:

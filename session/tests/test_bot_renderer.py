@@ -34,6 +34,12 @@ def closes_with(c, url):
     return e.value.code
 
 
+def bot(**kw):
+    """The full `state.bot` object: defaults for everything the bot has not reported."""
+    return {"connected": False, "following": False, "volume": 80, "muted": False, "channelId": None,
+            "channelName": None, "channels": [], **kw}
+
+
 def _until_pong(ws):
     out = []
     while (m := ws.receive_json())["type"] != "pong":
@@ -68,7 +74,7 @@ def test_host_commands_are_forwarded_to_the_bot_and_not_applied_until_it_answers
     for msg in ({"type": "bot.start"}, {"type": "bot.stop"}, {"type": "bot.volume", "percent": 30},
                 {"type": "bot.mute", "muted": True}):
         assert r.apply(msg, 2, "host") == [("bot", msg)]
-    assert r.snapshot(3)["bot"] == {"connected": False, "following": False, "volume": 80, "muted": False}
+    assert r.snapshot(3)["bot"] == bot(connected=False, following=False, volume=80, muted=False)
 
 
 def test_non_host_gets_not_host_even_with_a_bot_and_no_bot_gets_no_bot():
@@ -96,7 +102,7 @@ def test_detach_keeps_volume_and_mute_but_clears_following():
     r.bot_report(p.BotState(type="bot.state", connected=True, following=True, volume=35, muted=True), 1)
     assert r.bot["connected"] is True
     r.bot_attach(False, 2)
-    assert r.bot == {"connected": False, "following": False, "volume": 35, "muted": True}
+    assert r.bot == bot(connected=False, following=False, volume=35, muted=True)
 
 
 # ---- over websockets ----------------------------------------------------------------------------------------------------
@@ -124,16 +130,16 @@ def test_bot_state_reaches_every_member_inside_state_and_non_hosts_see_it(env):
         with bot_ws(c, code) as b:
             for ws in (h, g):
                 # attached but not in voice yet: `connected` is the bot's own "in a voice channel" report
-                assert next_state(ws)["bot"] == {"connected": False, "following": False, "volume": 80, "muted": False}
+                assert next_state(ws)["bot"] == bot(connected=False, following=False, volume=80, muted=False)
             report(b, following=True, volume=55, muted=True)
             for ws in (h, g):
                 s = next_state(ws)
-                assert s["bot"] == {"connected": True, "following": True, "volume": 55, "muted": True}
+                assert s["bot"] == bot(connected=True, following=True, volume=55, muted=True)
                 assert s["you"] in ("h", "g")
             late = fresh_state(g)                                       # a fresh hello sees it too
             assert late["bot"]["volume"] == 55
         for ws in (h, g):                                                # socket closed: disconnected, settings kept
-            assert next_state(ws)["bot"] == {"connected": False, "following": False, "volume": 55, "muted": True}
+            assert next_state(ws)["bot"] == bot(connected=False, following=False, volume=55, muted=True)
 
 
 def test_host_drives_the_bot_and_guest_cannot(env):
@@ -215,3 +221,78 @@ def test_clients_that_never_use_bot_see_only_the_extra_field(env):
         s = fresh_state(h)
         assert set(s) == {"type", "queue", "index", "playing", "positionMs", "at", "serverTime", "hostId", "members",
                           "you", "name", "hostName", "bot"} and s["bot"] is None
+
+
+# ---- voice channels chosen in the app --------------------------------------------------------------------------------
+CH1 = {"id": "111111111111111111", "name": "General", "members": 3, "joinable": True}
+CH2 = {"id": "222222222222222222", "name": "AFK", "members": 0, "joinable": False}
+
+
+def channels_msg(*chs):
+    return {"type": "bot.channels", "channels": list(chs)}
+
+
+def test_room_stores_channels_replaces_them_on_re_report_and_clears_them_on_detach():
+    r = room()
+    assert r.snapshot(0)["bot"] is None
+    ev = r.bot_attach(True, 1)
+    assert ev[1] == ("bot", {"type": "bot.channels.request"})              # the server asks on attach
+    assert r.snapshot(1)["bot"]["channels"] == []                           # empty list until reported
+    r.bot_channels(p.renderer_message.validate_python(channels_msg(CH1, CH2)), 2)
+    assert r.snapshot(2)["bot"]["channels"] == [CH1, CH2]
+    r.bot_channels(p.renderer_message.validate_python(channels_msg(CH2)), 3)  # replaced, not merged
+    assert r.snapshot(3)["bot"]["channels"] == [CH2]
+    r.bot_report(p.renderer_message.validate_python(
+        {"type": "bot.state", "connected": True, "following": True, "volume": 70, "muted": False,
+         "channelId": CH1["id"], "channelName": "General"}), 4)
+    assert r.bot["channels"] == [CH2] and r.bot["channelId"] == CH1["id"] and r.bot["channelName"] == "General"
+    r.bot_attach(False, 5)
+    assert r.bot["channels"] == [] and r.bot["channelId"] is None and r.bot["connected"] is False
+
+
+def test_bot_start_forwards_channel_id_verbatim_and_refresh_becomes_a_channel_request():
+    r = room()
+    r.bot_attach(True, 0)
+    assert r.apply({"type": "bot.start", "channelId": CH1["id"]}, 1, "host") == \
+        [("bot", {"type": "bot.start", "channelId": CH1["id"]})]
+    assert r.apply({"type": "bot.start"}, 1, "host") == [("bot", {"type": "bot.start"})]   # no channelId: untouched
+    assert r.apply({"type": "bot.refresh"}, 1, "host") == [("bot", {"type": "bot.channels.request"})]
+
+
+def test_guests_cannot_start_refresh_or_switch_channels_and_no_bot_is_reported():
+    r = room()
+    for msg in ({"type": "bot.start", "channelId": CH1["id"]}, {"type": "bot.refresh"}):
+        assert r.apply(msg, 0, "host")[0][1]["code"] == "no_bot"
+    r.bot_attach(True, 0)
+    for msg in ({"type": "bot.start", "channelId": CH1["id"]}, {"type": "bot.refresh"}, {"type": "bot.start"}):
+        assert r.apply(msg, 1, "guest")[0][1]["code"] == "not_host"
+    assert r.apply({"type": "bot.start", "channelId": 5}, 1, "host")[0][1]["code"] == "bad_message"
+
+
+def test_channels_over_websockets_request_on_attach_refresh_and_error_relay_to_host(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=Host&client=h") as h, \
+         c.websocket_connect(f"/ws?room={code}&name=Guest&client=g") as g:
+        fresh_state(h), fresh_state(g)
+        with bot_ws(c, code) as b:
+            assert drain_until(b, "bot.channels.request") == {"type": "bot.channels.request"}
+            b.send_json(channels_msg(CH1, CH2))
+            for ws in (h, g):                                   # every member sees the list, guests read-only
+                while (s := next_state(ws))["bot"]["channels"] != [CH1, CH2]:
+                    pass
+            g.send_json({"type": "bot.refresh"})
+            assert drain_until(g, "error")["code"] == "not_host"
+            g.send_json({"type": "bot.start", "channelId": CH1["id"]})
+            assert drain_until(g, "error")["code"] == "not_host"
+            h.send_json({"type": "bot.refresh"})
+            assert drain_until(b, "bot.channels.request") == {"type": "bot.channels.request"}
+            h.send_json({"type": "bot.start", "channelId": CH1["id"]})
+            assert drain_until(b, "bot.start") == {"type": "bot.start", "channelId": CH1["id"]}
+            b.send_json({"type": "error", "code": "bad_channel", "message": "no such voice channel"})
+            e = drain_until(h, "error")
+            assert (e["code"], e["message"]) == ("bad_channel", "no such voice channel")
+            g.send_json({"type": "ping", "t0": 1})               # the guest never sees the bot's refusal
+            assert all(m["type"] != "error" for m in _until_pong(g))
+            b.send_json({"type": "bot.channels", "channels": [{"id": "1", "name": "x", "members": -1, "joinable": True}]})
+            assert drain_until(b, "error")["code"] == "bad_message"

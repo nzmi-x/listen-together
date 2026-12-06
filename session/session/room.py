@@ -22,6 +22,9 @@ MAX_MEMBERS = 50
 ADVANCE_EARLY_MS = 250  # hand over this long before the end so renderers never run off the track
 
 Event = tuple[str, dict]
+CHANNELS_REQUEST = {"type": "bot.channels.request"}
+BOT_IDLE = {"connected": False, "following": False, "volume": 80, "muted": False, "channelId": None,
+            "channelName": None, "channels": []}
 
 
 @dataclass
@@ -115,7 +118,8 @@ class Room:
         if t in p.BOT_COMMANDS:
             if not self.bot_attached:
                 return [self._err("no_bot", "no bot is connected to this room")]
-            return [("bot", m.model_dump())]  # state changes only when the bot answers with bot.state
+            # state changes only when the bot answers (bot.state / bot.channels); bot.refresh is a channel-list request
+            return [("bot", CHANNELS_REQUEST if t == "bot.refresh" else m.model_dump(exclude_unset=True))]
 
         if t == "queue.add":
             if len(self.queue) + len(m.tracks) > MAX_QUEUE:
@@ -156,15 +160,27 @@ class Room:
     # ---- bot renderer -------------------------------------------------------
     def bot_attach(self, attached: bool, now_ms: int) -> list[Event]:
         """The renderer socket attached/detached. `bot.connected` (in voice) is the bot's own report, so attaching
-        leaves it as it was; a detached bot is neither in voice nor following. Volume/mute are kept."""
-        prev = self.bot or {"connected": False, "following": False, "volume": 80, "muted": False}
+        leaves it as it was and asks for the channel list; a detached bot is not in voice, not following and has no
+        channel list to offer. Volume/mute are kept."""
+        prev = self.bot or dict(BOT_IDLE)
         self.bot_attached = attached
-        self.bot = {**prev, "connected": prev["connected"] and attached, "following": prev["following"] and attached}
+        if attached:
+            self.bot = prev
+            return [("members", self.snapshot(now_ms)), ("bot", dict(CHANNELS_REQUEST))]
+        self.bot = {**prev, "connected": False, "following": False, "channelId": None, "channelName": None,
+                    "channels": []}
         return [("members", self.snapshot(now_ms))]
 
     def bot_report(self, msg: p.BotState, now_ms: int) -> list[Event]:
-        """The bot said what it is doing; store it and tell every member (as part of `state`)."""
-        self.bot = {"connected": msg.connected, "following": msg.following, "volume": msg.volume, "muted": msg.muted}
+        """The bot said what it is doing; store it (the channel list is kept) and tell every member."""
+        self.bot = {**(self.bot or BOT_IDLE), "connected": msg.connected, "following": msg.following,
+                    "volume": msg.volume, "muted": msg.muted, "channelId": msg.channelId,
+                    "channelName": msg.channelName}
+        return [("members", self.snapshot(now_ms))]
+
+    def bot_channels(self, msg: p.BotChannels, now_ms: int) -> list[Event]:
+        """Replace the stored channel list with the one the bot just reported."""
+        self.bot = {**(self.bot or BOT_IDLE), "channels": [c.model_dump() for c in msg.channels]}
         return [("members", self.snapshot(now_ms))]
 
     # ---- clock-driven auto-advance ------------------------------------------

@@ -91,8 +91,15 @@ class BotLeave(_M):
 
 
 class BotStart(_M):
-    """Host: the bot joins voice and follows this room. Forwarded to the renderer verbatim."""
+    """Host: the bot joins voice and follows this room. Forwarded to the renderer verbatim; `channelId` picks the
+    voice channel, otherwise the bot uses its configured CHANNEL_ID."""
     type: Literal["bot.start"]
+    channelId: str | None = Field(default=None, max_length=32)
+
+
+class BotRefresh(_M):
+    """Host: ask the bot to report its voice channels again (forwarded as `bot.channels.request`)."""
+    type: Literal["bot.refresh"]
 
 
 class BotStop(_M):
@@ -116,6 +123,28 @@ class BotState(_M):
     following: bool
     volume: int = Field(ge=0, le=100)
     muted: bool
+    channelId: str | None = Field(default=None, max_length=32)      # voice channel the bot is in (null: not connected)
+    channelName: str | None = Field(default=None, max_length=128)
+
+
+class BotChannel(_M):
+    id: str = Field(max_length=32)
+    name: str = Field(max_length=128)
+    members: int = Field(ge=0)
+    joinable: bool
+
+
+class BotChannels(_M):
+    """Renderer -> server only: the guild voice channels the bot can see."""
+    type: Literal["bot.channels"]
+    channels: list[BotChannel] = Field(max_length=200)
+
+
+class BotError(_M):
+    """Renderer -> server only: a command could not be carried out; relayed to the host as an `error`."""
+    type: Literal["error"]
+    code: str = Field(max_length=64)
+    message: str = Field(max_length=256)
 
 
 class BotMuteMusic(_M):
@@ -139,7 +168,7 @@ class KnockAnswer(_M):
 
 ClientMessage = Annotated[
     Hello | QueueAdd | QueueRemove | Play | Pause | Resume | Seek | Skip | Ping | ClaimHost
-    | BotStart | BotStop | BotVolume | BotMute | BotJoin | BotLeave | BotMuteMusic | LinkDiscord | KnockAnswer,
+    | BotStart | BotStop | BotVolume | BotMute | BotRefresh | BotJoin | BotLeave | BotMuteMusic | LinkDiscord | KnockAnswer,
     Field(discriminator="type"),
 ]
 client_message = TypeAdapter(ClientMessage)
@@ -147,8 +176,7 @@ client_message = TypeAdapter(ClientMessage)
 # Messages accepted by the protocol but implemented in later phases (pairing, old bot join/leave).
 DEFERRED = {"bot.join", "bot.leave", "bot.muteMusic", "link.discord"}
 # Host-only commands forwarded to the bot renderer socket.
-BOT_COMMANDS = {"bot.start", "bot.stop", "bot.volume", "bot.mute"}
-renderer_message = TypeAdapter(BotState)
+BOT_COMMANDS = {"bot.start", "bot.stop", "bot.volume", "bot.mute", "bot.refresh"}
 
 
 # ---- server -> client -------------------------------------------------------
@@ -157,11 +185,17 @@ class Member(_M):
     name: str
 
 
+renderer_message = TypeAdapter(Annotated[BotState | BotChannels | BotError, Field(discriminator="type")])
+
+
 class BotInfo(_M):
-    connected: bool
+    connected: bool           # in a voice channel
     following: bool
     volume: int = Field(ge=0, le=100)
     muted: bool
+    channelId: str | None = None
+    channelName: str | None = None
+    channels: list[BotChannel] = Field(default_factory=list)  # what the bot last reported; [] when none
 
 
 class State(_M):
