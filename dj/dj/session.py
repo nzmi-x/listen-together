@@ -16,10 +16,14 @@ log = logging.getLogger(f"{LOG_TAG}.session")
 PING_EVERY_S = 10
 
 
-def ws_url(session_base: str, code: str, client_id: str, name: str = CLIENT_NAME) -> str:
+def ws_url(session_base: str, code: str, client_id: str, name: str = CLIENT_NAME, bot_key: str | None = None) -> str:
+    """With `bot_key` the socket attaches as the room's bot renderer (never log this URL: it carries the key)."""
     u = urlsplit(session_base)
     scheme = "wss" if u.scheme == "https" else "ws"
-    return f"{scheme}://{u.netloc}{u.path.rstrip('/')}/ws?" + urlencode({"room": code, "name": name, "client": client_id})
+    q = {"room": code, "name": name, "client": client_id}
+    if bot_key:
+        q.update(renderer="bot", key=bot_key)
+    return f"{scheme}://{u.netloc}{u.path.rstrip('/')}/ws?" + urlencode(q)
 
 
 def new_client_id() -> str:
@@ -35,9 +39,14 @@ def make_resolver(origin_base: str, http: httpx.AsyncClient):
     return resolve
 
 
-async def pump(ws, follower: Follower, name: str = CLIENT_NAME) -> None:
-    """Passive listener: hello, then feed every event to the follower. Never raises on bad frames."""
+async def pump(ws, follower: Follower, name: str = CLIENT_NAME, on_bot=None, on_open=None) -> None:
+    """Hello, then feed every event to the follower; `bot.*` commands go to `on_bot`. Never raises on bad frames."""
     await ws.send(json.dumps({"type": "hello", "name": name}))
+    if on_open is not None:
+        try:
+            await on_open()
+        except Exception:
+            log.exception("on_open failed")
     async for raw in ws:
         try:
             msg = json.loads(raw)
@@ -46,7 +55,10 @@ async def pump(ws, follower: Follower, name: str = CLIENT_NAME) -> None:
         if not isinstance(msg, dict):
             continue
         try:
-            await follower.on_message(msg)
+            if on_bot is not None and str(msg.get("type", "")).startswith("bot."):
+                await on_bot(msg)  # never raises (BotController.handle catches everything)
+            else:
+                await follower.on_message(msg)
         except Exception:  # a bad event must not take the room down
             log.exception("event handling failed type=%s", msg.get("type"))
 
@@ -74,7 +86,14 @@ class RoomSession:
 
     def __init__(self, url: str, follower: Follower, connect, on_gone=None):
         self.url, self.follower, self.connect, self.on_gone = url, follower, connect, on_gone
+        self.controller = None  # a BotController: handles bot.* commands and reports bot.state
+        self.ws = None
         self._tasks: list[asyncio.Task] = []
+
+    async def send(self, msg: dict) -> None:
+        if self.ws is None:
+            raise ConnectionError("room socket is not connected")
+        await self.ws.send(json.dumps(msg))
 
     def start(self) -> None:
         self._tasks = [asyncio.create_task(self._run(), name="room-ws"),
@@ -93,11 +112,14 @@ class RoomSession:
                 async with self.connect(self.url) as ws:
                     log.info("connected to room")
                     delay = 1.0
+                    self.ws = ws
                     pinger = asyncio.create_task(ping_loop(ws, self.follower))
+                    c = self.controller
                     try:
-                        await pump(ws, self.follower)
+                        await pump(ws, self.follower, on_bot=c.handle if c else None, on_open=c.report if c else None)
                     finally:
                         pinger.cancel()
+                        self.ws = None
                 code = getattr(ws, "close_code", None)
                 if code == 4404:
                     raise _RoomGone

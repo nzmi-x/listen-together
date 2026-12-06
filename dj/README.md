@@ -65,8 +65,11 @@ DISCORD_TOKEN=paste-the-bot-token-here
 GUILD_ID=123456789012345678
 SESSION_BASE=https://listen.tinymong.dev
 ORIGIN_BASE=https://origin.tinymong.dev/addon/<token>
-# Optional: voice channel to use when the caller is not in one
+# Optional: voice channel to use when the caller is not in one (also where `bot.start` from the room joins)
 CHANNEL_ID=123456789012345678
+# Optional: same value as LISTEN_BOT_KEY on the session service. With it the bot attaches to the room as its
+# renderer, so the room's host can start/stop it and set volume/mute from the app.
+BOT_KEY=long-random-string
 ```
 
 systemd `EnvironmentFile` takes plain `KEY=value` lines (no `export`, no quotes needed). `ORIGIN_BASE` contains the addon
@@ -101,6 +104,20 @@ INFO [naz-music] naz-music.follower: restart reason=seek track=qobuz:8767428 sta
 INFO [naz-music] naz-music.follower: first_frame_at=2710ms track=qobuz:8767428 strategy=output
 INFO [naz-music] naz-music.follower: tick track=qobuz:8767428 playing=True position=0ms target=18432ms drift=+12ms vol=80%
 ```
+
+## Controlled from the room (renderer mode)
+
+With `BOT_KEY` set, `/music join CODE` opens the room socket as `renderer=bot&key=…`. The room's **host** can then send
+`bot.start`, `bot.stop`, `bot.volume {percent}` and `bot.mute {muted}`; the bot answers each with
+`bot.state {connected, following, volume, muted}` (also on connect and after joining/leaving voice), and the session
+service shows it to every member in `state.bot`. `connected` means "in a voice channel".
+
+- `bot.start` joins `CHANNEL_ID` (else stays in the channel it is in) and follows the room from its current position.
+- `bot.stop` leaves voice and stops playing but **keeps the socket**, so the host can `bot.start` again.
+- Volume is the same linear PCM gain as `/music volume`; mute is gain 0 while the pipe keeps being consumed, so unmuting
+  continues at the room position. A bad command is logged and ignored; `bot.state` is sent regardless.
+- `/music leave` still drops the room entirely (socket included).
+- Without `BOT_KEY` the bot joins as an ordinary member, as before.
 
 ## Behaviour notes
 

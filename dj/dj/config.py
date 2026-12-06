@@ -20,11 +20,13 @@ class Config:
     session_base: str
     origin_base: str = field(repr=False)  # contains the addon token
     channel_id: int | None = None
+    bot_key: str | None = field(default=None, repr=False)  # LISTEN_BOT_KEY on the session service
 
     def __repr__(self) -> str:  # explicit: nothing secret, even if a field's repr is changed later
         host = urlsplit(self.origin_base).netloc
         return (f"Config(guild_id={self.guild_id}, session_base={self.session_base!r}, "
-                f"origin_host={host!r}, channel_id={self.channel_id}, token=<redacted>)")
+                f"origin_host={host!r}, channel_id={self.channel_id}, token=<redacted>, "
+                f"bot_key={'<redacted>' if self.bot_key else None})")
 
     __str__ = __repr__
 
@@ -61,4 +63,5 @@ def load(env=None) -> Config:
         session_base=_base(env, "SESSION_BASE", DEFAULT_SESSION_BASE),
         origin_base=_base(env, "ORIGIN_BASE", None),
         channel_id=_int(env, "CHANNEL_ID", False),
+        bot_key=(env.get("BOT_KEY") or "").strip() or None,
     )

@@ -60,6 +60,8 @@ class Follower:
                  volume: int = DEFAULT_VOLUME):
         self.resolve, self.spawn, self.clock = resolve, spawn, clock_ms
         self.volume = volume
+        self.muted = False          # gain 0 while True; the pipe keeps being consumed, so the position is not lost
+        self.active = True          # False: keep tracking the room but produce no audio (bot.stop)
         self.sync = ClockSync()
         self.room_code = ""
         # room model
@@ -88,7 +90,15 @@ class Follower:
     # ---- derived ---------------------------------------------------------------------
     @property
     def gain(self) -> float:
-        return volume_to_gain(self.volume)
+        return 0.0 if self.muted else volume_to_gain(self.volume)
+
+    async def set_active(self, on: bool) -> None:
+        """Start/stop producing audio. The room model stays current either way, so start resumes at the right spot."""
+        self.active = on
+        if not on:
+            self._stop_pipe("inactive")
+        elif self.playing and self.current is not None:
+            await self._restart("start")
 
     def target_ms(self) -> int:
         t = target_position(self.playing, self.pos_ms, self.at_ms, self.sync.server_now(self.clock()))
@@ -183,6 +193,8 @@ class Follower:
     async def _restart(self, reason: str) -> None:
         """Stop the pipe and start a new one at the room position. At most one spawn per call."""
         self._stop_pipe(f"restart: {reason}")
+        if not self.active:
+            return
         gen = self._gen
         cur = self.current
         if not (self.playing and cur):
@@ -261,7 +273,7 @@ class Follower:
 
     async def tick(self) -> None:
         """Called ~4x a second: fast-seek fallback, catching up, drift control, end of track, retries."""
-        if not (self.playing and self.current):
+        if not (self.active and self.playing and self.current):
             return
         now, key, p = self.clock(), self.current["key"], self.pipe
         if p is None:
