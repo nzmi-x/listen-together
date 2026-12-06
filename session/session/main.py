@@ -25,6 +25,12 @@ from .room import Room
 from .store import JsonStore
 
 log = logging.getLogger("session")
+if not log.handlers:  # uvicorn's dictConfig disables loggers made at import; own the handler
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(levelname)s:     [session] %(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
+    log.propagate = False
 
 # Room codes: 6 chars, no vowels (can't spell words), no look-alikes.
 ALPHABET = "BCDFGHJKLMNPQRSTVWXZ23456789"
