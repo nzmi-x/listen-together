@@ -391,6 +391,8 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         if uid:
             reg.member_user[(r.code, mid)] = uid
             presence.register(uid, sid, clock())
+        log.info("joined room=%s mid=%s members=%d events=%s", r.code, mid[:8], len(r.members),
+                 [e[1].get("type") for e in events])
         await _dispatch(reg, r, mid, events)
         try:
             while True:
