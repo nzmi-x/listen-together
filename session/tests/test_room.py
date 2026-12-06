@@ -159,9 +159,9 @@ def test_room_with_no_members_keeps_queue_freezes_timeline_and_next_joiner_hosts
 
 def test_bot_and_link_messages_are_deferred_not_crashes():
     r = room()
-    ev = r.apply({"type": "bot.volume", "gain": 0.5}, 0, "a")
+    ev = r.apply({"type": "bot.join", "guildId": "1", "channelId": "2"}, 0, "a")
     assert ev[0][1]["code"] == "unsupported"
-    assert r.apply({"type": "bot.volume", "gain": 5}, 0, "a")[0][1]["code"] == "bad_message"
+    assert r.apply({"type": "bot.volume", "gain": 5}, 0, "a")[0][1]["code"] == "bad_message"  # old shape is gone
     assert r.apply({"type": "nope"}, 0, "a")[0][1]["code"] == "bad_message"
 
 

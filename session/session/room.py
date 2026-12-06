@@ -41,6 +41,8 @@ class Room:
     anchor_at_ms: int = 0
     host_id: str | None = None
     members: list[Member] = field(default_factory=list)  # join order: earliest first
+    bot: dict | None = None  # {connected (in voice), following, volume, muted}; None until a renderer first attaches
+    bot_attached: bool = False  # a bot renderer socket is connected right now (gates bot.* commands)
 
     # ---- reads -------------------------------------------------------------
     def current_track(self) -> p.TrackRef | None:
@@ -59,7 +61,7 @@ class Room:
             queue=self.queue, index=self.index, playing=self.playing,
             positionMs=self.anchor_pos_ms, at=self.anchor_at_ms, serverTime=now_ms,
             hostId=self.host_id, members=[p.Member(id=m.id, name=m.name) for m in self.members],
-            you=viewer, name=self.name or None, hostName=self._host_name(),
+            you=viewer, name=self.name or None, hostName=self._host_name(), bot=self.bot,
         ).model_dump()
 
     def _host_name(self) -> str | None:
@@ -109,6 +111,10 @@ class Room:
             return [self._err("unsupported", f"{t} is not available in this server version")]
         if sender != self.host_id:
             return [self._err("not_host", "only the host can control playback and the queue")]
+        if t in p.BOT_COMMANDS:
+            if not self.bot_attached:
+                return [self._err("no_bot", "no bot is connected to this room")]
+            return [("bot", m.model_dump())]  # state changes only when the bot answers with bot.state
 
         if t == "queue.add":
             if len(self.queue) + len(m.tracks) > MAX_QUEUE:
@@ -145,6 +151,20 @@ class Room:
             self.anchor_at_ms = now_ms
             return [self._timeline()]
         return [self._err("unsupported", f"unknown message {t}")]
+
+    # ---- bot renderer -------------------------------------------------------
+    def bot_attach(self, attached: bool, now_ms: int) -> list[Event]:
+        """The renderer socket attached/detached. `bot.connected` (in voice) is the bot's own report, so attaching
+        leaves it as it was; a detached bot is neither in voice nor following. Volume/mute are kept."""
+        prev = self.bot or {"connected": False, "following": False, "volume": 80, "muted": False}
+        self.bot_attached = attached
+        self.bot = {**prev, "connected": prev["connected"] and attached, "following": prev["following"] and attached}
+        return [("members", self.snapshot(now_ms))]
+
+    def bot_report(self, msg: p.BotState, now_ms: int) -> list[Event]:
+        """The bot said what it is doing; store it and tell every member (as part of `state`)."""
+        self.bot = {"connected": msg.connected, "following": msg.following, "volume": msg.volume, "muted": msg.muted}
+        return [("members", self.snapshot(now_ms))]
 
     # ---- clock-driven auto-advance ------------------------------------------
     def maybe_advance(self, now_ms: int) -> list[Event]:

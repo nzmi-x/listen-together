@@ -90,9 +90,32 @@ class BotLeave(_M):
     type: Literal["bot.leave"]
 
 
+class BotStart(_M):
+    """Host: the bot joins voice and follows this room. Forwarded to the renderer verbatim."""
+    type: Literal["bot.start"]
+
+
+class BotStop(_M):
+    type: Literal["bot.stop"]
+
+
 class BotVolume(_M):
     type: Literal["bot.volume"]
-    gain: float = Field(ge=0.0, le=1.0)
+    percent: int = Field(ge=0, le=100)
+
+
+class BotMute(_M):
+    type: Literal["bot.mute"]
+    muted: bool
+
+
+class BotState(_M):
+    """Renderer -> server only (never accepted from a normal client): what the bot is doing right now."""
+    type: Literal["bot.state"]
+    connected: bool
+    following: bool
+    volume: int = Field(ge=0, le=100)
+    muted: bool
 
 
 class BotMuteMusic(_M):
@@ -116,19 +139,29 @@ class KnockAnswer(_M):
 
 ClientMessage = Annotated[
     Hello | QueueAdd | QueueRemove | Play | Pause | Resume | Seek | Skip | Ping | ClaimHost
-    | BotJoin | BotLeave | BotVolume | BotMuteMusic | LinkDiscord | KnockAnswer,
+    | BotStart | BotStop | BotVolume | BotMute | BotJoin | BotLeave | BotMuteMusic | LinkDiscord | KnockAnswer,
     Field(discriminator="type"),
 ]
 client_message = TypeAdapter(ClientMessage)
 
-# Messages accepted by the protocol but implemented in later phases (bot renderer, pairing).
-DEFERRED = {"bot.join", "bot.leave", "bot.volume", "bot.muteMusic", "link.discord"}
+# Messages accepted by the protocol but implemented in later phases (pairing, old bot join/leave).
+DEFERRED = {"bot.join", "bot.leave", "bot.muteMusic", "link.discord"}
+# Host-only commands forwarded to the bot renderer socket.
+BOT_COMMANDS = {"bot.start", "bot.stop", "bot.volume", "bot.mute"}
+renderer_message = TypeAdapter(BotState)
 
 
 # ---- server -> client -------------------------------------------------------
 class Member(_M):
     id: str
     name: str
+
+
+class BotInfo(_M):
+    connected: bool
+    following: bool
+    volume: int = Field(ge=0, le=100)
+    muted: bool
 
 
 class State(_M):
@@ -144,6 +177,7 @@ class State(_M):
     you: str | None = None  # the receiver's own member id
     name: str | None = None      # room label: display name of whoever opened the room
     hostName: str | None = None  # display name of the current host
+    bot: BotInfo | None = None   # renderer state; null until a bot has ever attached to this room
 
 
 class Track(_M):

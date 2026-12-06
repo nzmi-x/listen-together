@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hmac
 import logging
+import os
 import secrets
 import time
 import uuid
@@ -41,6 +43,7 @@ class Registry:
         self.clock = clock
         self.rooms: dict[str, Room] = {}
         self.conns: dict[str, dict[str, WebSocket]] = {}  # code -> member id -> socket
+        self.bots: dict[str, WebSocket] = {}  # code -> the room's bot renderer socket (not a member)
         self.empty_since: dict[str, int] = {}
         self.member_user: dict[tuple[str, str], str] = {}  # (room code, member id) -> userId
 
@@ -57,6 +60,7 @@ class Registry:
             if now - since > EMPTY_TTL_MS:
                 self.rooms.pop(code, None)
                 self.conns.pop(code, None)
+                self.bots.pop(code, None)
                 for k in [k for k in self.member_user if k[0] == code]:
                     del self.member_user[k]
                 del self.empty_since[code]
@@ -87,18 +91,27 @@ async def _send(ws: WebSocket, msg: dict) -> None:
 
 
 async def _dispatch(reg: Registry, room: Room, sender: str, events: list) -> None:
+    """Targets: sender | others (every member but the sender, plus the bot) | members (humans only) |
+    bot (the renderer only) | all (every member and the bot)."""
     conns = reg.conns[room.code]
     for target, msg in events:
+        bot = reg.bots.get(room.code)
         if target == "sender":
-            ids = [sender]
+            ids, to_bot = [sender], False
         elif target == "others":
-            ids = [i for i in conns if i != sender]
+            ids, to_bot = [i for i in conns if i != sender], True
+        elif target == "members":
+            ids, to_bot = list(conns), False
+        elif target == "bot":
+            ids, to_bot = [], True
         else:
-            ids = list(conns)
+            ids, to_bot = list(conns), True
         for i in ids:
             if i in conns:
                 out = {**msg, "you": i} if msg.get("type") == "state" else msg
                 await _send(conns[i], out)
+        if to_bot and bot is not None:
+            await _send(bot, msg)
 
 
 class IdentityBody(BaseModel):
@@ -120,8 +133,9 @@ class AdmitBody(BaseModel):
 ADVANCE_TICK_S = 0.5
 
 
-def create_app(clock: Callable[[], int] = now_ms, users_path=None) -> FastAPI:
+def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str | None = None) -> FastAPI:
     reg = Registry(clock)
+    bot_key = bot_key if bot_key is not None else (os.environ.get("LISTEN_BOT_KEY") or None)  # None: renderer mode off
 
     async def advance_rooms() -> None:
         """One pass of the server clock over live rooms: Room.maybe_advance decides, this only broadcasts."""
@@ -320,7 +334,8 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket, room: str | None = None, name: str = "guest",
-                          client: str | None = None, user: str | None = None, token: str | None = None):
+                          client: str | None = None, user: str | None = None, token: str | None = None,
+                          renderer: str | None = None, key: str | None = None):
         """`room=CODE` joins an existing room, `room=new` creates one. `client=<stable id>` lets a
         reconnect keep its seat and host role.
 
@@ -328,6 +343,9 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None) -> FastAPI:
         device token (X-Device-Token header or `token=` query); a bad or missing proof closes with 4401.
         With `user` and no `room` the socket is a lobby socket: presence + knockResult only."""
         await ws.accept()
+        if renderer is not None:
+            await _renderer(ws, room, renderer, key)
+            return
         uid = None
         if user is not None:
             uid = identity.authenticate(ws.headers.get("x-device-token") or token)
@@ -405,9 +423,63 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None) -> FastAPI:
             if conns.get(mid) is ws:  # a replaced socket must not evict the new one
                 del conns[mid]
                 reg.member_user.pop((r.code, mid), None)
-                await _dispatch(reg, r, mid, r.apply({"type": "leave"}, clock(), mid))
+                await asyncio.shield(_dispatch(reg, r, mid, r.apply({"type": "leave"}, clock(), mid)))  # see _renderer
                 if not r.members:
                     reg.empty_since[r.code] = clock()
+
+    async def _renderer(ws: WebSocket, room: str | None, role: str, key: str | None) -> None:
+        """`renderer=bot&key=<LISTEN_BOT_KEY>`: the room's audio renderer. Not a member (can't be host, doesn't keep
+        the room alive); receives every room event, answers ping/hello, reports `bot.state`."""
+        if role != "bot":
+            await ws.close(code=4400, reason="unknown renderer")
+            return
+        if not bot_key or not hmac.compare_digest((key or "").encode(), bot_key.encode()):
+            await ws.close(code=4403, reason="bad renderer key")  # also when renderer mode is disabled
+            return
+        r = reg.get(room) if room and room != "new" else None
+        if r is None:
+            await ws.close(code=4404, reason="unknown room")
+            return
+        if (old := reg.bots.get(r.code)) is not None:  # one renderer per room: the newer socket wins
+            reg.bots[r.code] = ws
+            try:
+                await old.close(code=4000, reason="replaced by newer connection")
+            except Exception:
+                pass
+        else:
+            reg.bots[r.code] = ws
+        await _dispatch(reg, r, "", r.bot_attach(True, clock()))
+        try:
+            while True:
+                raw = await ws.receive_text()
+                try:
+                    msg = json.loads(raw) if len(raw) <= MAX_FRAME_BYTES else None
+                    assert isinstance(msg, dict)
+                except (ValueError, AssertionError):
+                    await _send(ws, p.Error(code="bad_message", message="expected a JSON object").model_dump())
+                    continue
+                kind = msg.get("type")
+                if kind == "ping" and isinstance(msg.get("t0"), (int, float)):
+                    await _send(ws, p.Pong(t0=msg["t0"], serverTime=clock()).model_dump())
+                elif kind == "hello":
+                    await _send(ws, r.snapshot(clock()))
+                elif kind == "bot.state":
+                    try:
+                        m = p.renderer_message.validate_python(msg)
+                    except ValidationError as e:
+                        await _send(ws, p.Error(code="bad_message", message=e.errors()[0]["msg"]).model_dump())
+                        continue
+                    await _dispatch(reg, r, "", r.bot_report(m, clock()))
+                else:
+                    await _send(ws, p.Error(code="unsupported",
+                                            message="renderer sockets accept hello, ping and bot.state").model_dump())
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if reg.bots.get(r.code) is ws:  # a replaced socket must not evict its successor
+                del reg.bots[r.code]
+                # shielded: a cancelled handler must not drop the "bot left" broadcast half-way through the members
+                await asyncio.shield(_dispatch(reg, r, "", r.bot_attach(False, clock())))
 
     async def _lobby(ws: WebSocket, uid: str, sid: int) -> None:
         lobby.setdefault(uid, {})[sid] = ws

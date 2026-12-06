@@ -266,9 +266,9 @@ def test_three_members_every_join_and_leave_reaches_the_others_once(env):
             for ws in (a, b):  # exactly one state each, already naming the newcomer
                 got = until_pong(ws)
                 assert [m["type"] for m in got] == ["state"] and names(got[0]) == ["A", "B", "C"]
-        for ws in (a, b):  # C left: exactly one state each
-            got = until_pong(ws)
-            assert [m["type"] for m in got] == ["state"] and names(got[0]) == ["A", "B"]
+        for ws in (a, b):  # C left: exactly one state each (the leave is broadcast by another task: wait for it)
+            assert names(drain_until(ws, "state")) == ["A", "B"]
+            assert until_pong(ws) == []
 
 
 def test_state_has_room_name_and_host_name(env):
