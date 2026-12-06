@@ -192,20 +192,27 @@ def test_snapshot_validates_against_protocol_model():
     assert p.State.model_validate(s).you == "a"
 
 
-def test_join_goes_to_others_leave_goes_to_all_remaining():
+def test_join_answers_the_joiner_and_tells_the_others_leave_goes_to_all_remaining():
     r = Room(code="X")
     ev = r.apply({"type": "join", "name": "A"}, 0, "a")
-    assert [(t, m["type"]) for t, m in ev] == [("others", "state")] and ev[0][1]["name"] == "A"
+    assert [(t, m["type"]) for t, m in ev] == [("sender", "state"), ("others", "state")]
+    assert ev[0][1]["you"] == "a" and ev[0][1]["name"] == "A" and [m["id"] for m in ev[0][1]["members"]] == ["a"]
     ev = r.apply({"type": "join", "name": "B"}, 1, "b")
-    assert ev[0][0] == "others" and [m["name"] for m in ev[0][1]["members"]] == ["A", "B"]
-    ev = r.apply({"type": "join", "name": "B2"}, 2, "b")  # same-seat rejoin: still never echoed to the rejoiner
-    assert ev[0][0] == "others" and [m["name"] for m in ev[0][1]["members"]] == ["A", "B2"]
+    assert [t for t, _ in ev] == ["sender", "others"] and [m["name"] for m in ev[0][1]["members"]] == ["A", "B"]
+    ev = r.apply({"type": "join", "name": "B2"}, 2, "b")  # same-seat rejoin: the rejoiner gets its snapshot too
+    assert [t for t, _ in ev] == ["sender", "others"] and [m["name"] for m in ev[1][1]["members"]] == ["A", "B2"]
     ev = r.apply({"type": "leave"}, 3, "b")
     assert ev[0][0] == "all" and [m["name"] for m in ev[0][1]["members"]] == ["A"]  # the leaver is already gone
     assert r.snapshot(4)["hostName"] == "A"
-    # hello is the one answer a client gets for itself
-    ev = r.apply({"type": "hello"}, 5, "a")
+    # the join snapshot already answered a's first hello (no duplicate); a later hello is a refresh
+    assert r.apply({"type": "hello"}, 5, "a") == []
+    ev = r.apply({"type": "hello"}, 6, "a")
     assert [(t, m["type"]) for t, m in ev] == [("sender", "state")]
+    # a first hello that renames still answers: the state the client holds is out of date
+    r.apply({"type": "join", "name": "C"}, 7, "c")
+    ev = r.apply({"type": "hello", "name": "Cee"}, 8, "c")
+    assert [t for t, _ in ev] == ["sender", "others"]
+
 
 
 def test_queue_add_and_remove_answer_with_queue_events_only():

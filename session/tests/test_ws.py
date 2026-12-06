@@ -35,7 +35,9 @@ def drain_until(ws, typ):
 
 
 def fresh_state(ws):
-    """hello, then ping as a sentinel: the last state before the pong is the reply to hello."""
+    """A refreshed snapshot. The first hello after joining is a no-op (the join already sent a state), so say hello
+    twice; then ping as a sentinel: the last state before the pong is the reply to the second hello."""
+    ws.send_json({"type": "hello"})
     ws.send_json({"type": "hello"})
     ws.send_json({"type": "ping", "t0": 0})
     last = None
@@ -164,6 +166,7 @@ def test_host_leaves_and_earliest_member_is_promoted(env):
 def test_garbage_frames_do_not_kill_connection(env):
     c, _, _ = env
     with c.websocket_connect("/ws?room=new") as ws:
+        assert ws.receive_json()["type"] == "state"          # the join snapshot
         ws.send_text("not json")
         assert ws.receive_json()["code"] == "bad_message"
         ws.send_text("[1]")
@@ -171,6 +174,7 @@ def test_garbage_frames_do_not_kill_connection(env):
         ws.send_json({"type": "play"})  # missing index
         assert ws.receive_json()["code"] == "bad_message"
         ws.send_json({"type": "hello"})
+        ws.send_json({"type": "hello"})                      # the first one was answered by the join snapshot
         assert ws.receive_json()["type"] == "state"
 
 
@@ -200,9 +204,11 @@ def test_exact_event_sequence_for_one_socket_and_a_joiner(env):
     c, _, _ = env
     code = new_room(c)
     with c.websocket_connect(f"/ws?room={code}&name=Ann") as a:
-        assert until_pong(a) == []                         # connecting sends nothing on its own
-        s = hello(a)                                       # hello -> state
-        assert names(s) == ["Ann"] and s["you"] == s["hostId"]
+        s = a.receive_json()                               # connecting alone answers with the state
+        assert s["type"] == "state" and names(s) == ["Ann"] and s["you"] == s["hostId"]
+        assert until_pong(a) == []
+        a.send_json({"type": "hello"})                     # the join already answered: no duplicate
+        assert until_pong(a) == []
         a.send_json({"type": "queue.add", "tracks": [T]})  # queue.add -> queue, not state
         q = a.receive_json()
         assert q["type"] == "queue" and len(q["queue"]) == 1 and q["queue"][0]["key"] == T["key"]
@@ -214,16 +220,39 @@ def test_exact_event_sequence_for_one_socket_and_a_joiner(env):
         with c.websocket_connect(f"/ws?room={code}&name=Bob") as b:
             ja = a.receive_json()                          # first client: state with 2 members
             assert ja["type"] == "state" and names(ja) == ["Ann", "Bob"] and ja["you"] == s["you"]
-            assert until_pong(b) == []                     # the joiner got nothing from the join itself
-            sb = hello(b)                                  # ...its one state comes from hello
-            assert names(sb) == ["Ann", "Bob"] and sb["you"] != ja["you"]
-            assert until_pong(b) == []                     # and no duplicate follows
+            sb = b.receive_json()                          # the joiner: its one state, from the join itself
+            assert sb["type"] == "state" and names(sb) == ["Ann", "Bob"] and sb["you"] != ja["you"]
+            b.send_json({"type": "hello"})                 # well-behaved hello: still no second state
+            assert until_pong(b) == []
             assert until_pong(a) == []                     # hello did not echo to the first client
             assert {k: v for k, v in ja.items() if k not in ("you", "serverTime")} == \
                 {k: v for k, v in sb.items() if k not in ("you", "serverTime")}
+            b.send_json({"type": "hello"})                 # a later hello is a refresh: the same snapshot again
+            again = drain_until(b, "state")
+            assert names(again) == ["Ann", "Bob"] and again["you"] == sb["you"]
         left = a.receive_json()                            # Bob leaves: exactly one state to Ann
         assert left["type"] == "state" and names(left) == ["Ann"] and left["you"] == s["you"]
         assert until_pong(a) == []
+
+
+def test_a_client_that_connects_and_says_nothing_still_gets_the_state(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=Quiet") as q:
+        s = q.receive_json()
+        assert s["type"] == "state" and len(s["members"]) == 1 and s["you"] == s["hostId"] and s["bot"] is None
+
+
+def test_hello_does_not_produce_a_second_state(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=Polite") as q:
+        q.send_json({"type": "hello", "name": "Polite"})
+        q.send_json({"type": "ping", "t0": 0})
+        seen = []
+        while (m := q.receive_json())["type"] != "pong":
+            seen.append(m["type"])
+        assert seen == ["state"]
 
 
 def test_queue_mutations_never_answer_with_state(env):

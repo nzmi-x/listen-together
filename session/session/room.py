@@ -42,6 +42,7 @@ class Room:
     host_id: str | None = None
     members: list[Member] = field(default_factory=list)  # join order: earliest first
     bot: dict | None = None  # {connected (in voice), following, volume, muted}; None until a renderer first attaches
+    fresh: set[str] = field(default_factory=set)  # members sent their join snapshot whose first hello is still due
     bot_attached: bool = False  # a bot renderer socket is connected right now (gates bot.* commands)
 
     # ---- reads -------------------------------------------------------------
@@ -199,14 +200,16 @@ class Room:
             self.host_id = sender
         if not self.name:
             self.name = name
-        # Others only. The joiner gets its snapshot from `hello` alone, so a client sees exactly one
-        # state per membership change and never a stale copy of one it has already moved past.
-        return [("others", self.snapshot(now_ms))]
+        # The joiner gets its snapshot right away (a client that never says hello must not hang), the others get
+        # theirs; the joiner's first `hello` is then a no-op, so everyone sees exactly one state per change.
+        self.fresh.add(sender)
+        return [("sender", self.snapshot(now_ms, viewer=sender)), ("others", self.snapshot(now_ms))]
 
     def _leave(self, sender: str, now_ms: int) -> list[Event]:
         if not self.has_member(sender):
             return []
         self.members = [m for m in self.members if m.id != sender]
+        self.fresh.discard(sender)
         if self.host_id == sender:
             self.host_id = self.members[0].id if self.members else None
         if not self.members and self.playing:  # nobody listening: freeze, queue survives
@@ -216,10 +219,15 @@ class Room:
     def _hello(self, m: p.Hello, sender: str, now_ms: int) -> list[Event]:
         out: list[Event] = []
         name = m.name.strip()[:32]
+        renamed = False
         for mem in self.members:
             if mem.id == sender and name and name != mem.name:
-                mem.name = name
+                mem.name, renamed = name, True
                 out.append(("others", self.snapshot(now_ms)))
+        first = sender in self.fresh
+        self.fresh.discard(sender)
+        if first and not renamed:  # the join snapshot already answered this hello
+            return []
         return [("sender", self.snapshot(now_ms, viewer=sender)), *out]
 
     def _claim(self, sender: str, now_ms: int) -> list[Event]:
