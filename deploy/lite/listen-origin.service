@@ -1,0 +1,13 @@
+[Unit]
+Description=Listen Together lossless origin
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/listen-together/origin
+EnvironmentFile=%h/.config/listen-together/origin.env
+ExecStart=%h/listen-together/.venv/bin/uvicorn origin.app:factory --factory --host 127.0.0.1 --port 8099
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

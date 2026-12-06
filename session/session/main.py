@@ -369,6 +369,8 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             await ws.close(code=4404, reason="unknown room")
             return
         mid = (client or "")[:64] or uuid.uuid4().hex[:12]
+        log.info("open room=%s mid=%s user=%s ua=%r", r.code, mid[:12], bool(uid),
+                 (ws.headers.get("user-agent") or "")[:60])
         conns = reg.conns[r.code]
         if (old := conns.get(mid)) is not None:  # stale socket from the same client
             conns[mid] = ws
@@ -402,6 +404,8 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
                 except (ValueError, AssertionError):
                     await _send(ws, p.Error(code="bad_message", message="expected a JSON object").model_dump())
                     continue
+                if msg.get("type") != "ping":
+                    log.info("recv room=%s mid=%s type=%s", r.code, mid[:12], msg.get("type"))
                 if uid:  # any well-formed frame proves the client is alive, not only `ping`
                     presence.touch(uid, sid, clock())
                 if msg.get("type") == "knockAnswer":
@@ -420,6 +424,8 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         except WebSocketDisconnect:
             pass
         finally:
+            log.info("close room=%s mid=%s code=%s reason=%r", r.code, mid[:12],
+                     getattr(ws, "close_code", None), getattr(ws, "close_reason", "") or "")
             if uid:
                 presence.drop(uid, sid)
             if conns.get(mid) is ws:  # a replaced socket must not evict the new one
