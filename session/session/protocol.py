@@ -105,9 +105,18 @@ class LinkDiscord(_M):
     code: str
 
 
+class KnockAnswer(_M):
+    """Host's reply to a `knock` event. allow+once admits without touching the stored policy;
+    allow without once also sets that friend's policy to "always"."""
+    type: Literal["knockAnswer"]
+    to: str
+    allow: bool
+    once: bool = False
+
+
 ClientMessage = Annotated[
     Hello | QueueAdd | QueueRemove | Play | Pause | Resume | Seek | Skip | Ping | ClaimHost
-    | BotJoin | BotLeave | BotVolume | BotMuteMusic | LinkDiscord,
+    | BotJoin | BotLeave | BotVolume | BotMuteMusic | LinkDiscord | KnockAnswer,
     Field(discriminator="type"),
 ]
 client_message = TypeAdapter(ClientMessage)
@@ -164,3 +173,26 @@ class Error(_M):
     type: Literal["error"] = "error"
     code: str
     message: str
+
+
+# ---- friends / knock (Phase 6) ----------------------------------------------------
+Policy = Literal["always", "ask", "never"]
+
+
+class UserRef(_M):
+    userId: str
+    name: str
+
+
+class Knock(_M):
+    """To the host: `{"type":"knock","from":{"userId","name"}}`. Dump with by_alias=True."""
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    type: Literal["knock"] = "knock"
+    from_: UserRef = Field(alias="from")
+
+
+class KnockResult(_M):
+    """To the knocker. Dump with exclude_none=True so a denial carries no `token` key."""
+    type: Literal["knockResult"] = "knockResult"
+    status: Literal["admitted", "denied"]
+    token: str | None = None

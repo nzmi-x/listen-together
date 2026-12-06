@@ -7,10 +7,17 @@ import time
 import uuid
 from collections.abc import Callable
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, ValidationError
 
 from . import protocol as p
+from .friends import FriendError, Friends
+from .identity import Identity
+from .knock import Knocks
+from .presence import Presence
 from .room import Room
+from .store import JsonStore
 
 # Room codes: 6 chars, no vowels (can't spell words), no look-alikes.
 ALPHABET = "BCDFGHJKLMNPQRSTVWXZ23456789"
@@ -30,6 +37,14 @@ class Registry:
         self.rooms: dict[str, Room] = {}
         self.conns: dict[str, dict[str, WebSocket]] = {}  # code -> member id -> socket
         self.empty_since: dict[str, int] = {}
+        self.member_user: dict[tuple[str, str], str] = {}  # (room code, member id) -> userId
+
+    def owner_of(self, room: Room) -> str | None:
+        """The user behind the room's current host (None for an anonymous host)."""
+        return self.member_user.get((room.code, room.host_id)) if room.host_id else None
+
+    def rooms_of(self, uid: str) -> list[str]:
+        return [c for (c, _m), u in self.member_user.items() if u == uid]
 
     def _reap(self) -> None:
         now = self.clock()
@@ -37,6 +52,8 @@ class Registry:
             if now - since > EMPTY_TTL_MS:
                 self.rooms.pop(code, None)
                 self.conns.pop(code, None)
+                for k in [k for k in self.member_user if k[0] == code]:
+                    del self.member_user[k]
                 del self.empty_since[code]
 
     def create(self) -> Room:
@@ -79,10 +96,43 @@ async def _dispatch(reg: Registry, room: Room, sender: str, events: list) -> Non
                 await _send(conns[i], out)
 
 
-def create_app(clock: Callable[[], int] = now_ms) -> FastAPI:
+class IdentityBody(BaseModel):
+    name: str = Field(min_length=1, max_length=32)
+
+
+class AcceptBody(BaseModel):
+    code: str = Field(min_length=1, max_length=32)
+
+
+class PolicyBody(BaseModel):
+    policy: p.Policy
+
+
+class AdmitBody(BaseModel):
+    token: str = Field(min_length=1, max_length=128)
+
+
+def create_app(clock: Callable[[], int] = now_ms, users_path=None) -> FastAPI:
     app = FastAPI(title="listen-together session")
     reg = Registry(clock)
-    app.state.registry = reg
+    store = JsonStore(users_path)
+    identity = Identity(store, clock)
+    friends = Friends(store, clock)
+    knocks = Knocks()
+    presence = Presence()
+    app.state.registry, app.state.identity, app.state.friends = reg, identity, friends
+    app.state.knocks, app.state.presence = knocks, presence
+
+    def authed(x_device_token: str | None = Header(default=None)) -> str:
+        uid = identity.authenticate(x_device_token)
+        if uid is None:
+            raise HTTPException(401, "missing or invalid X-Device-Token")
+        identity.touch(uid)
+        return uid
+
+    @app.exception_handler(FriendError)
+    async def _friend_error(_req, e: FriendError):
+        return JSONResponse({"detail": e.detail}, status_code=e.status)
 
     @app.get("/healthz")
     async def healthz():
@@ -92,11 +142,173 @@ def create_app(clock: Callable[[], int] = now_ms) -> FastAPI:
     async def new_room():
         return {"code": reg.create().code}
 
+    # ---- identity ---------------------------------------------------------------
+    @app.post("/identity")
+    async def make_identity(body: IdentityBody, x_device_token: str | None = Header(default=None)):
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(422, "name must not be blank")
+        if x_device_token is not None:  # repeat call: same user, name refreshed
+            uid = identity.authenticate(x_device_token)
+            if uid is None:
+                raise HTTPException(401, "invalid X-Device-Token")
+            identity.rename(uid, name)
+            identity.touch(uid)
+            return {"userId": uid, "deviceToken": x_device_token, "name": name}
+        user, token = identity.create(name)
+        return {"userId": user["userId"], "deviceToken": token, "name": user["name"]}
+
+    # ---- friends ----------------------------------------------------------------
+    @app.post("/friends/invite")
+    async def friends_invite(me: str = Depends(authed)):
+        code, exp = friends.invite(me)
+        return {"code": code, "expiresAt": exp}
+
+    @app.post("/friends/accept")
+    async def friends_accept(body: AcceptBody, me: str = Depends(authed)):
+        return {"friend": identity.get(friends.accept(me, body.code))}
+
+    def listening_for(viewer: str, fid: str, now: int) -> dict | None:
+        """What `viewer` may see of friend `fid`'s room. Room codes are only ever disclosed here, so
+        every rule must fail closed: a "never" on either side, a stranger host, or a stale socket -> None."""
+        if friends.policy(viewer, fid) == "never" or not presence.online(fid, now):
+            return None
+        codes = reg.rooms_of(fid)
+        codes.sort(key=lambda c: reg.owner_of(reg.rooms[c]) != fid)  # a room they host first
+        for code in codes:
+            room = reg.rooms.get(code)
+            owner = reg.owner_of(room) if room else None
+            if owner is None or owner == viewer:
+                continue
+            if friends.policy(owner, viewer) in (None, "never"):  # the room's owner decides who sees it
+                continue
+            t = room.current_track()
+            return {"roomCode": code, "title": t.title if t else None, "artist": t.artist if t else None,
+                    "album": t.album if t else None, "positionMs": room.current_position(now)}
+        return None
+
+    @app.get("/friends")
+    async def friends_list(me: str = Depends(authed)):
+        now = clock()
+        out = []
+        for fid in friends.friends_of(me):
+            u = identity.get(fid)
+            if u is None:
+                continue
+            out.append({"userId": fid, "name": u["name"], "online": presence.online(fid, now),
+                        "policy": friends.policy(me, fid), "listening": listening_for(me, fid, now)})
+        out.sort(key=lambda f: (not f["online"], f["name"].casefold()))
+        return {"friends": out}
+
+    @app.post("/friends/{friend_id}/policy")
+    async def friends_policy(friend_id: str, body: PolicyBody, me: str = Depends(authed)):
+        friends.set_policy(me, friend_id, body.policy)
+        return {"ok": True}
+
+    @app.delete("/friends/{friend_id}")
+    async def friends_delete(friend_id: str, me: str = Depends(authed)):
+        if friends.remove(me, friend_id):
+            knocks.purge_pair(me, friend_id)
+        return {"ok": True}
+
+    # ---- knock / admit ----------------------------------------------------------
+    async def to_user(uid: str, msg: dict) -> None:
+        for (code, mid), u in list(reg.member_user.items()):
+            if u == uid and (ws := reg.conns.get(code, {}).get(mid)) is not None:
+                await _send(ws, msg)
+        for ws in list(lobby.get(uid, {}).values()):
+            await _send(ws, msg)
+
+    lobby: dict[str, dict[int, WebSocket]] = {}  # userId -> room-less sockets
+
+    @app.post("/rooms/{code}/knock")
+    async def knock(code: str, me: str = Depends(authed)):
+        room = reg.get(code)
+        if room is None:
+            raise HTTPException(404, "unknown room")
+        now = clock()
+        host = reg.owner_of(room)
+        if not knocks.allow((me, host or f"room:{room.code}"), now):
+            raise HTTPException(429, "too many knocks", headers={"Retry-After": "60"})
+        if host == me:
+            return {"status": "admitted", "token": knocks.issue(room.code, me, me, now)}
+        policy = friends.policy(host, me) if host else None  # None: stranger or anonymous host
+        if policy in (None, "never"):
+            return {"status": "denied", "token": None}
+        if policy == "always":
+            return {"status": "admitted", "token": knocks.issue(room.code, me, host, now)}
+        if knocks.add_pending(room.code, me, host, now):  # "ask": prompt the host once
+            u = identity.get(me)
+            hws = reg.conns[room.code].get(room.host_id)
+            if hws is not None:
+                await _send(hws, p.Knock(from_=p.UserRef(**u)).model_dump(by_alias=True))
+        return {"status": "pending", "token": None}
+
+    @app.post("/rooms/{code}/admit")
+    async def admit(code: str, body: AdmitBody, me: str = Depends(authed)):
+        room = reg.get(code)
+        if room is None:
+            raise HTTPException(404, "unknown room")
+        if not knocks.consume(body.token, room.code, me, clock()):
+            raise HTTPException(403, "invalid, expired or already used token")
+        return room.snapshot(clock())
+
+    async def answer_knock(r: Room, host_mid: str, msg: p.KnockAnswer) -> list[dict]:
+        """Host's knockAnswer. Returns error messages for the host (empty on success)."""
+        def err(code: str, text: str):
+            return [p.Error(code=code, message=text).model_dump()]
+
+        host_user = reg.owner_of(r)
+        if host_user is None:
+            return err("no_user", "connect with user= to answer knocks")
+        now = clock()
+        state = knocks.pop_pending(r.code, msg.to, host_user, now)
+        if state == "expired":
+            return err("knock_expired", "that knock timed out")
+        if state == "none":
+            return err("no_knock", "no pending knock from that user")
+        if not msg.allow:
+            await to_user(msg.to, p.KnockResult(status="denied").model_dump(exclude_none=True))
+            return []
+        if not msg.once:  # "always allow": persist before admitting
+            try:
+                friends.set_policy(host_user, msg.to, "always")
+            except FriendError:  # unfriended while the knock was pending
+                await to_user(msg.to, p.KnockResult(status="denied").model_dump(exclude_none=True))
+                return []
+        elif not friends.is_friend(host_user, msg.to):
+            await to_user(msg.to, p.KnockResult(status="denied").model_dump(exclude_none=True))
+            return []
+        tok = knocks.issue(r.code, msg.to, host_user, now)
+        await to_user(msg.to, p.KnockResult(status="admitted", token=tok).model_dump(exclude_none=True))
+        return []
+
     @app.websocket("/ws")
-    async def ws_endpoint(ws: WebSocket, room: str, name: str = "guest", client: str | None = None):
-        """`room=CODE` joins an existing room, `room=new` creates one.
-        `client=<stable id>` lets a reconnect keep its seat and host role."""
+    async def ws_endpoint(ws: WebSocket, room: str | None = None, name: str = "guest",
+                          client: str | None = None, user: str | None = None, token: str | None = None):
+        """`room=CODE` joins an existing room, `room=new` creates one. `client=<stable id>` lets a
+        reconnect keep its seat and host role.
+
+        `user=<userId>` maps the socket to a user for presence and knocks. It must be proven with the
+        device token (X-Device-Token header or `token=` query); a bad or missing proof closes with 4401.
+        With `user` and no `room` the socket is a lobby socket: presence + knockResult only."""
         await ws.accept()
+        uid = None
+        if user is not None:
+            uid = identity.authenticate(ws.headers.get("x-device-token") or token)
+            if uid is None or uid != user:
+                await ws.close(code=4401, reason="bad device token")
+                return
+            identity.touch(uid)
+            if name == "guest":
+                name = identity.get(uid)["name"]
+        sid = id(ws)
+        if room is None:
+            if uid is None:
+                await ws.close(code=4400, reason="room or user required")
+                return
+            await _lobby(ws, uid, sid)
+            return
         r = reg.create() if room == "new" else reg.get(room)
         if r is None:
             await ws.close(code=4404, reason="unknown room")
@@ -119,6 +331,9 @@ def create_app(clock: Callable[[], int] = now_ms) -> FastAPI:
             conns.pop(mid, None)
             await ws.close(code=4403)
             return
+        if uid:
+            reg.member_user[(r.code, mid)] = uid
+            presence.register(uid, sid, clock())
         await _dispatch(reg, r, mid, events)
         try:
             while True:
@@ -132,15 +347,56 @@ def create_app(clock: Callable[[], int] = now_ms) -> FastAPI:
                 except (ValueError, AssertionError):
                     await _send(ws, p.Error(code="bad_message", message="expected a JSON object").model_dump())
                     continue
+                if uid and msg.get("type") == "ping" and isinstance(msg.get("t0"), (int, float)):
+                    presence.touch(uid, sid, clock())
+                if msg.get("type") == "knockAnswer":
+                    try:
+                        ka = p.client_message.validate_python(msg)
+                    except ValidationError as e:
+                        await _send(ws, p.Error(code="bad_message", message=e.errors()[0]["msg"]).model_dump())
+                        continue
+                    if mid != r.host_id:
+                        await _send(ws, p.Error(code="not_host", message="only the host can answer knocks").model_dump())
+                        continue
+                    for e in await answer_knock(r, mid, ka):
+                        await _send(ws, e)
+                    continue
                 await _dispatch(reg, r, mid, r.apply(msg, clock(), mid))
         except WebSocketDisconnect:
             pass
         finally:
+            if uid:
+                presence.drop(uid, sid)
             if conns.get(mid) is ws:  # a replaced socket must not evict the new one
                 del conns[mid]
+                reg.member_user.pop((r.code, mid), None)
                 await _dispatch(reg, r, mid, r.apply({"type": "leave"}, clock(), mid))
                 if not r.members:
                     reg.empty_since[r.code] = clock()
+
+    async def _lobby(ws: WebSocket, uid: str, sid: int) -> None:
+        lobby.setdefault(uid, {})[sid] = ws
+        presence.register(uid, sid, clock())
+        try:
+            while True:
+                try:
+                    msg = json.loads(await ws.receive_text())
+                except ValueError:
+                    msg = None
+                if not isinstance(msg, dict):
+                    await _send(ws, p.Error(code="bad_message", message="expected a JSON object").model_dump())
+                elif msg.get("type") == "ping" and isinstance(msg.get("t0"), (int, float)):
+                    presence.touch(uid, sid, clock())
+                    await _send(ws, p.Pong(t0=msg["t0"], serverTime=clock()).model_dump())
+                else:
+                    await _send(ws, p.Error(code="unsupported", message="lobby sockets only accept ping").model_dump())
+        except WebSocketDisconnect:
+            pass
+        finally:
+            presence.drop(uid, sid)
+            lobby.get(uid, {}).pop(sid, None)
+            if uid in lobby and not lobby[uid]:
+                del lobby[uid]
 
     return app
 
