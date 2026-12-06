@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from .branding import LOG_TAG
 from .ffmpeg import build_args
@@ -19,7 +20,10 @@ log = logging.getLogger(f"{LOG_TAG}.follower")
 DEFAULT_VOLUME = 80
 RESOLVE_TTL_MS = 5 * 60_000   # reuse a resolved URL for seeks/resumes inside this window
 RESTART_COOLDOWN_MS = 3_000   # drift-triggered restarts at most this often
-STARTUP_TIMEOUT_MS = 10_000   # no first audio frame by then: start over
+STARTUP_TIMEOUT_MS = 20_000   # no first audio frame by then: start over (a deep output seek can take 6 s+)
+FAST_SEEK_WINDOW_MS = 1_500   # an input (Range) seek must deliver a frame this fast, else output seek
+ALIGN_DONE_MS = 40            # close enough to the room to start playing (two frames)
+ALIGN_AHEAD_MS = 300          # pipe further ahead than this: hold silent until the room catches up
 RETRY_EVERY_MS = 10_000
 MAX_RETRIES = 3
 END_SLACK_MS = 1_500
@@ -37,6 +41,13 @@ Resolve = Callable[[str], Awaitable[Stream]]
 Spawn = Callable[[list[str], int], object]  # (ffmpeg args, start_ms) -> pipe
 
 
+@dataclass
+class _FastSeek:
+    pipe: object
+    since: int
+    host: str
+
+
 def fmt_ms(ms: int | None) -> str:
     if ms is None:
         return "?:??"
@@ -46,9 +57,8 @@ def fmt_ms(ms: int | None) -> str:
 
 class Follower:
     def __init__(self, resolve: Resolve, spawn: Spawn, clock_ms: Callable[[], int], *,
-                 lead_ms: int = 600, volume: int = DEFAULT_VOLUME):
+                 volume: int = DEFAULT_VOLUME):
         self.resolve, self.spawn, self.clock = resolve, spawn, clock_ms
-        self.lead_ms = lead_ms          # expected ffmpeg start-up latency; learned from real starts
         self.volume = volume
         self.sync = ClockSync()
         self.room_code = ""
@@ -68,8 +78,12 @@ class Follower:
         self._fails: dict[str, tuple[int, int]] = {}
         self._last_restart = 0
         self._last_log = 0
-        self._lead_learned = False
         self._finished = False
+        self.strategy = "start"                      # how the current pipe seeks: start | input | output
+        self._fast: _FastSeek | None = None          # a time-boxed input-seek attempt in flight
+        self._seek_modes: dict[str, str] = {}        # stream host -> "input" works | "output" only
+        self._first_noted = False
+        self.spawns = 0
 
     # ---- derived ---------------------------------------------------------------------
     @property
@@ -144,6 +158,7 @@ class Follower:
     # ---- pipe control ------------------------------------------------------------------
     def _stop_pipe(self, why: str) -> None:
         self._gen += 1  # also cancels any restart that is still resolving
+        self._fast = None
         if self.pipe is not None:
             log.info("pipe stopped (%s)", why)
             try:
@@ -183,27 +198,69 @@ class Follower:
             return
         if gen != self._gen:  # a newer event took over while we were resolving
             return
-        start = self.target_ms() + self.lead_ms
+        start = self.target_ms()
         dur = cur.get("durationMs")
         if dur and start >= dur:
             log.info("restart skipped: start %s >= duration %s (track over)", fmt_ms(start), fmt_ms(dur))
             self._finished = True
             return
+        host = urlsplit(stream.url).netloc
+        # A seek first tries the fast input (Range) seek unless this host is known to starve on it.
+        mode = "start" if start <= 0 else ("output" if self._seek_modes.get(host) == "output" else "input")
+        if not self._spawn(key, stream, start, mode, host):
+            return
+        log.info("restart reason=%s track=%s start=%dms strategy=%s", reason, key, start, mode)
+
+    def _spawn(self, key: str, stream: Stream, start: int, mode: str, host: str) -> bool:
         try:
-            self.pipe = self.spawn(build_args(stream.url, stream.headers, start), start)
+            args = build_args(stream.url, stream.headers, start, seek="input" if mode == "input" else "output")
+            self.pipe = self.spawn(args, start)
         except Exception as e:  # ffmpeg missing, bad URL scheme ...
             log.warning("spawn failed key=%s err=%s: skipping", key, e)
             self._fail(key)
             self.pipe = None
+            return False
+        self.loaded_key, self.strategy, self._first_noted = key, mode, False
+        self._fast = _FastSeek(self.pipe, self.clock(), host) if mode == "input" else None
+        self.spawns += 1
+        return True
+
+    async def _fallback_to_output_seek(self, why: str) -> None:
+        """The input seek delivered nothing: kill it and respawn ONCE with an output seek."""
+        fs, cur = self._fast, self.current
+        self._fast = None
+        if fs is None or cur is None:
             return
-        self.loaded_key = key
-        self._lead_learned = False
-        self.restarts += 1
-        log.info("restart reason=%s track=%s start=%dms (target=%dms lead=%dms)", reason, key, start,
-                 self.target_ms(), self.lead_ms)
+        self._seek_modes[fs.host] = "output"
+        log.warning("input seek %s on host=%s: respawning with output seek", why, fs.host)
+        self._stop_pipe("input seek starved")
+        stream = self._streams.get(cur["key"])
+        if stream is None:  # resolve cache was dropped meanwhile: do a normal restart
+            await self._restart("seek-fallback")
+            return
+        start = self.target_ms()
+        dur = cur.get("durationMs")
+        if dur and start >= dur:
+            self._finished = True
+            return
+        self._last_restart = self.clock()
+        if self._spawn(cur["key"], stream[0], start, "output", fs.host):
+            log.info("respawned track=%s start=%dms strategy=output", cur["key"], start)
+
+    def _align(self, p) -> None:
+        """Catch the pipe up to the room. ffmpeg runs faster than real time, so after any start the buffer
+        is AHEAD of nothing: it holds audio from `start`, while the room has moved on. Skip that audio."""
+        behind = self.target_ms() - p.position_ms
+        if behind > ALIGN_DONE_MS:
+            skipped = p.skip(min(behind // 20, p.buffered_frames))
+            behind -= skipped * 20
+        if behind <= ALIGN_DONE_MS and behind >= -ALIGN_AHEAD_MS:
+            p.aligned = True
+            log.info("aligned track=%s position=%dms target=%dms strategy=%s", (self.current or {}).get("key"),
+                     p.position_ms, self.target_ms(), self.strategy)
 
     async def tick(self) -> None:
-        """Called about once a second: drift control, end-of-track, retries, periodic journal line."""
+        """Called ~4x a second: fast-seek fallback, catching up, drift control, end of track, retries."""
         if not (self.playing and self.current):
             return
         now, key, p = self.clock(), self.current["key"], self.pipe
@@ -212,6 +269,22 @@ class Follower:
             if not self._finished and 0 < n < MAX_RETRIES and now - last >= RETRY_EVERY_MS:
                 await self._restart("retry")
             return
+        fs = self._fast
+        if fs is not None and fs.pipe is p:
+            if p.has_audio:
+                self._seek_modes[fs.host] = "input"
+                self._fast = None
+                log.info("input seek works on host=%s", fs.host)
+            elif now - fs.since >= FAST_SEEK_WINDOW_MS:
+                await self._fallback_to_output_seek(f"delivered no frame in {FAST_SEEK_WINDOW_MS}ms")
+                return
+            elif not p.alive:
+                await self._fallback_to_output_seek("exited without output")
+                return
+        if p.has_audio and not self._first_noted:
+            self._first_noted = True
+            log.info("first_frame_at=%sms track=%s strategy=%s", getattr(p, "first_frame_after_ms", None), key,
+                     self.strategy)
         if not p.alive:
             dur = self.current.get("durationMs")
             if self._finished or (dur and dur - p.position_ms <= END_SLACK_MS):
@@ -224,21 +297,25 @@ class Follower:
                 self._fail(key)
                 self._stop_pipe("died")
             return
-        if not p.started:
+        if not p.has_audio:
             if now - self._last_restart > STARTUP_TIMEOUT_MS:
-                log.warning("no audio %ds after start track=%s: restarting", STARTUP_TIMEOUT_MS // 1000, key)
+                log.warning("no audio %ds after start track=%s strategy=%s: restarting", STARTUP_TIMEOUT_MS // 1000,
+                            key, self.strategy)
                 self._fail(key)
                 await self._restart("startup-timeout")
             return
-        if not self._lead_learned:  # learn the real start-up latency so restarts land on time
-            self._lead_learned = True
-            first = getattr(p, "first_frame_after_ms", None)
-            if first is not None:
-                self.lead_ms = min(int(0.5 * self.lead_ms + 0.5 * first), 3000)
+        if not p.aligned:
+            self._align(p)
+            return
         target = self.target_ms()
-        if needs_restart(target, p.position_ms) and now - self._last_restart >= RESTART_COOLDOWN_MS:
-            log.warning("drift %+dms exceeds %dms", drift_ms(target, p.position_ms), DRIFT_RESTART_MS)
-            await self._restart("drift")
+        d = drift_ms(target, p.position_ms)
+        if needs_restart(target, p.position_ms):
+            if d < 0 and p.buffered_frames * 20 >= -d:  # behind but the audio is already buffered: just skip
+                p.skip(-d // 20)
+                log.info("drift %+dms: skipped ahead", d)
+            elif now - self._last_restart >= RESTART_COOLDOWN_MS:
+                log.warning("drift %+dms exceeds %dms", d, DRIFT_RESTART_MS)
+                await self._restart("drift")
         elif now - self._last_log >= LOG_EVERY_MS:
             self._log("tick")
 

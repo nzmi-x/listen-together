@@ -18,11 +18,23 @@ class FakePipe:
     def __init__(self, args, start_ms):
         self.args, self.start_ms = args, start_ms
         self.position_ms = start_ms
-        self.started = True
+        self.started = True          # frames consumed
+        self.has_audio = True        # frames produced by ffmpeg
+        self.aligned = True
+        self.buffered_frames = 0
+        self.skipped: list[int] = []
         self.alive = True
         self.stopped = False
         self.first_frame_after_ms = 400
         self.stderr_tail = "boom"
+
+    def skip(self, frames):
+        n = min(frames, self.buffered_frames)
+        self.buffered_frames -= n
+        self.position_ms += 20 * n
+        self.skipped.append(n)
+        self.started = self.started or n > 0
+        return n
 
     def stop(self):
         self.stopped = True
@@ -36,13 +48,13 @@ def ss_of(args):
 class Rig:
     """A follower wired to fakes: records every resolve and every ffmpeg spawn."""
 
-    def __init__(self, lead_ms=0, resolve_error=None, spawn_error=None):
+    def __init__(self, resolve_error=None, spawn_error=None):
         self.clock = Clock()
         self.resolves: list[str] = []
         self.spawned: list[FakePipe] = []
         self.resolve_error, self.spawn_error = resolve_error, spawn_error
         self.gate: asyncio.Event | None = None
-        self.f = Follower(self._resolve, self._spawn, self.clock, lead_ms=lead_ms)
+        self.f = Follower(self._resolve, self._spawn, self.clock)
         self.f.room_code = "BCDFGH"
 
     async def _resolve(self, key):
@@ -63,6 +75,12 @@ class Rig:
     @property
     def ss(self):
         return [ss_of(p.args) for p in self.spawned]
+
+    @property
+    def seeks(self):
+        """Per spawn: None (no seek), 'input' (-ss before -i) or 'output' (-ss after -i)."""
+        return [None if "-ss" not in p.args else ("input" if p.args.index("-ss") < p.args.index("-i") else "output")
+                for p in self.spawned]
 
     # message helpers (server time == local time unless a test sets an offset)
     def state(self, queue=(), index=0, playing=False, pos=0, at=None, server_time=None):

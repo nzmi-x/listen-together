@@ -70,12 +70,6 @@ async def test_server_clock_offset_is_applied(rig):
     assert rig.f.target_ms() == 2_000
 
 
-async def test_lead_time_compensates_ffmpeg_startup():
-    rig = Rig(lead_ms=600)
-    await rig.f.on_message(rig.state(queue=[T1], playing=True, pos=10_000))
-    assert rig.ss == ["10.6"]
-
-
 async def test_state_broadcasts_do_not_restart_when_in_sync(rig):
     await rig.f.on_message(rig.state(queue=[T1], playing=True, pos=0))
     for _ in range(3):  # membership changes re-broadcast the state; the pipe keeps pace with the room
@@ -122,19 +116,11 @@ async def test_tick_restarts_only_past_300ms_and_respects_cooldown(rig):
     assert len(rig.spawned) == 3
 
 
-async def test_tick_learns_startup_latency_once(rig):
-    await rig.f.on_message(rig.state(queue=[T1], playing=True))
-    rig.spawned[-1].first_frame_after_ms = 1_000
-    rig.spawned[-1].position_ms = rig.f.target_ms()
-    await rig.f.tick()
-    assert rig.f.lead_ms == 500  # 0.5*0 + 0.5*1000
-    await rig.f.tick()
-    assert rig.f.lead_ms == 500
-
-
 async def test_pipe_that_never_produces_audio_is_restarted(rig):
     await rig.f.on_message(rig.state(queue=[T1], playing=True))
     rig.spawned[-1].started = False
+    rig.spawned[-1].has_audio = False
+    rig.spawned[-1].aligned = False
     rig.clock.t += STARTUP_TIMEOUT_MS - 1
     await rig.f.tick()
     assert len(rig.spawned) == 1
@@ -296,6 +282,8 @@ async def test_audio_source_gives_silence_without_a_pipe_and_applies_gain(rig):
     assert src.read() == SILENCE and not src.is_opus()
 
     class P:
+        aligned = True
+
         def __init__(self):
             self.n = 0
 
@@ -307,3 +295,10 @@ async def test_audio_source_gives_silence_without_a_pipe_and_applies_gain(rig):
     out = np.frombuffer(src.read(), dtype="<i2")
     assert out[0] == 8_000 and len(out) == FRAME_BYTES // 2   # default 80%
     assert src.read() == SILENCE                              # underrun -> silence, not end-of-stream
+
+    class Held(P):
+        aligned = False
+
+    held = Held()
+    rig.f.pipe = held
+    assert src.read() == SILENCE and held.n == 0              # not caught up yet: silent, and nothing consumed

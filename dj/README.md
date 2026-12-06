@@ -97,15 +97,22 @@ Journal lines look like:
 
 ```
 INFO [naz-music] naz-music.follower: track track=qobuz:8767428 playing=True position=0ms target=0ms drift=n/a vol=80%
-INFO [naz-music] naz-music.follower: restart reason=track track=qobuz:8767428 start=600ms (target=12ms lead=600ms)
+INFO [naz-music] naz-music.follower: restart reason=seek track=qobuz:8767428 start=40000ms strategy=input
+INFO [naz-music] naz-music.follower: first_frame_at=2710ms track=qobuz:8767428 strategy=output
 INFO [naz-music] naz-music.follower: tick track=qobuz:8767428 playing=True position=0ms target=18432ms drift=+12ms vol=80%
 ```
 
 ## Behaviour notes
 
-- **Restarts:** new track, seek and resume each restart ffmpeg once at the room position (`-ss`). Pause stops feeding and
-  holds the position. A pipe more than 300 ms from the room is restarted (at most every 3 s).
-- **Start-up latency** is measured and added to `-ss`, so playback lands on the room clock instead of behind it.
+- **Seeking:** ffmpeg runs without `-re` (it fills a 1 s ring and blocks, so the first frame is not rate-limited). A
+  seek starts with `-ss` as an *input* option for 1.5 s (fast, HTTP Range). Some signed streams (Qobuz) answer that with
+  zero bytes, so if no audio arrives in the window, or ffmpeg exits silently, the bot respawns once with `-ss` as an
+  *output* option (slow first frame, but reliable) and remembers per host to go straight to output seek.
+  Logs show which `strategy=` worked and `first_frame_at=…ms`.
+- **Alignment:** output seeks can take several seconds to the first frame, so instead of guessing a lead time the bot
+  stays silent until the pipe is within 40 ms of the room clock, skipping buffered frames to catch up. A pipe more than
+  300 ms off after that is restarted (at most every 3 s). The follower ticks at 4 Hz.
+- **Start-up watchdog:** 20 s without a first frame counts as a failed attempt (retried up to 3 times).
 - **Bad URLs never crash the bot:** a failed resolve or ffmpeg start is logged and skipped; a failed track is retried up to
   3 times, and the next track event always gets a fresh attempt.
 - The room has no "track ended" event, so the bot goes quiet at the end of a track and waits for the host to advance.

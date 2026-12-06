@@ -16,7 +16,8 @@ class RoomAudio(discord.AudioSource):
 
     def read(self) -> bytes:
         pipe = self.follower.pipe
-        frame = pipe.read_frame() if pipe is not None else None
+        # Silent (and nothing consumed) until the follower has skipped the buffer up to the room position.
+        frame = pipe.read_frame() if pipe is not None and pipe.aligned else None
         if frame is None:
             return SILENCE  # keep the voice player alive between tracks / while paused / while buffering
         return apply_gain(frame, self.follower.gain)

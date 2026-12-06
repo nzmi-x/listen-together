@@ -57,9 +57,12 @@ async def ping_loop(ws, follower: Follower) -> None:
         await ws.send(json.dumps({"type": "ping", "t0": follower.clock()}))
 
 
+TICK_S = 0.25  # fine enough for the 1.5 s fast-seek window and for catching up after a start
+
+
 async def tick_loop(follower: Follower) -> None:
     while True:
-        await asyncio.sleep(1)
+        await asyncio.sleep(TICK_S)
         try:
             await follower.tick()
         except Exception:
