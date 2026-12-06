@@ -2,3 +2,5 @@
 __pycache__/
 .pytest_cache/
 users.json
+deploy/lite/.origin-token
+deploy/lite/*.env
