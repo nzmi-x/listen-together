@@ -1,0 +1,118 @@
+# Melo DJ
+
+A standalone Discord music bot that renders a **Listen Together** room into a voice channel. It is a separate
+bot application and a separate process: it contains no agent code and shares nothing with the Hermes gateway.
+
+```
+Listen Together room (session service)  --ws-->  Melo DJ  --ffmpeg-->  Discord voice (Opus, DAVE/E2EE)
+origin (/stream/<key> -> signed FLAC URL)  <--http--
+```
+
+It joins the room as a passive listener named `MeloDJ`, follows `state` / `track` / `timeline` / `queue`
+events, resolves the current track through the origin, decodes it with ffmpeg and keeps the pipe within
+300 ms of the room clock (restarting ffmpeg at the room position on a new track, seek or resume).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/music join <code>` | Join **your** current voice channel and follow that room |
+| `/music leave` | Stop following and disconnect |
+| `/music now` | Show the room's current track and position |
+| `/music volume <0-100>` | Linear PCM gain, default 80 |
+
+## 1. Create the bot in the Discord Developer Portal
+
+1. Open <https://discord.com/developers/applications> and click **New Application**. Name it `Melo DJ`
+   and accept the terms.
+2. Copy the **Application ID** from *General Information* (you need it for the invite URL).
+3. Open the **Bot** tab.
+   - Click **Reset Token**, confirm, and copy the token. It is shown **once**; treat it like a password.
+   - Turn **Public Bot** off so nobody else can add it.
+   - Leave all three **Privileged Gateway Intents** off. The bot needs none.
+4. Invite it to your server. Open this URL (replace `APPLICATION_ID`):
+
+   ```
+   https://discord.com/oauth2/authorize?client_id=APPLICATION_ID&scope=bot%20applications.commands&permissions=3146752
+   ```
+
+   - **Scopes:** `bot` and `applications.commands`
+   - **Bot permissions (3146752):** View Channels (1024), Connect (1048576), Speak (2097152)
+
+   You can build the same URL in *OAuth2 → URL Generator* by ticking those two scopes and those three permissions.
+5. In Discord, enable *User Settings → Advanced → Developer Mode*, then right-click your server → **Copy Server ID**
+   (`GUILD_ID`). Optionally right-click a voice channel → **Copy Channel ID** (`CHANNEL_ID`).
+
+## 2. Requirements
+
+- Python 3.13 and [uv](https://docs.astral.sh/uv/)
+- `ffmpeg` on `PATH` and the Opus library (Fedora: `sudo dnf install ffmpeg-free libopus`; Debian: `apt install ffmpeg libopus0`)
+- `discord.py[voice]==2.7.1` and `davey` (installed by `uv sync`). Discord requires DAVE end-to-end encryption for voice;
+  without `davey` the bot refuses to start.
+
+## 3. Configure
+
+Create `~/.config/melo-dj/env` and lock it down (it holds the bot token):
+
+```sh
+mkdir -p ~/.config/melo-dj
+install -m 600 /dev/null ~/.config/melo-dj/env
+$EDITOR ~/.config/melo-dj/env
+```
+
+```ini
+DISCORD_TOKEN=paste-the-bot-token-here
+GUILD_ID=123456789012345678
+SESSION_BASE=https://listen.tinymong.dev
+ORIGIN_BASE=https://origin.tinymong.dev/addon/<token>
+# Optional: voice channel to use when the caller is not in one
+CHANNEL_ID=123456789012345678
+```
+
+systemd `EnvironmentFile` takes plain `KEY=value` lines (no `export`, no quotes needed). `ORIGIN_BASE` contains the addon
+token, so it is secret too. Neither value is ever logged: the startup line prints only the guild id and the origin *host*.
+
+## 4. Run
+
+```sh
+cd dj
+uv sync
+set -a; . ~/.config/melo-dj/env; set +a
+uv run python -m dj          # foreground, for a first test
+```
+
+As a systemd **user** service:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp melo-dj.service ~/.config/systemd/user/
+# edit WorkingDirectory= if the repo is not at ~/Documents/listen-together
+systemctl --user daemon-reload
+systemctl --user enable --now melo-dj
+loginctl enable-linger "$USER"      # keep it running after you log out
+journalctl --user -u melo-dj -f     # one line per state change: track, position, target, drift
+```
+
+Journal lines look like:
+
+```
+INFO [melo-dj] melo-dj.follower: track track=qobuz:8767428 playing=True position=0ms target=0ms drift=n/a vol=80%
+INFO [melo-dj] melo-dj.follower: restart reason=track track=qobuz:8767428 start=600ms (target=12ms lead=600ms)
+INFO [melo-dj] melo-dj.follower: tick track=qobuz:8767428 playing=True position=0ms target=18432ms drift=+12ms vol=80%
+```
+
+## Behaviour notes
+
+- **Restarts:** new track, seek and resume each restart ffmpeg once at the room position (`-ss`). Pause stops feeding and
+  holds the position. A pipe more than 300 ms from the room is restarted (at most every 3 s).
+- **Start-up latency** is measured and added to `-ss`, so playback lands on the room clock instead of behind it.
+- **Bad URLs never crash the bot:** a failed resolve or ffmpeg start is logged and skipped; a failed track is retried up to
+  3 times, and the next track event always gets a fresh attempt.
+- The room has no "track ended" event, so the bot goes quiet at the end of a track and waits for the host to advance.
+- Only `http(s)` URLs are passed to ffmpeg (protocol whitelist), and the bot only responds in the configured server.
+
+## Tests
+
+```sh
+cd dj && uv run pytest -q     # no Discord, no network, no ffmpeg
+```
