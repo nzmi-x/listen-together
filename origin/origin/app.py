@@ -6,11 +6,11 @@ import os
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from . import flac
-from .resolver import Resolver
+from .resolver import Resolver, Track
 
 _FORWARD = ("content-range", "content-length", "accept-ranges", "etag", "last-modified")
 _MIME = {"flac": "audio/flac", "mp4": "audio/mp4"}
@@ -39,6 +39,21 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
 
     app = FastAPI(title="listen-together origin", lifespan=lifespan)
     app.state.cache = cache
+    app.state.stats = {"cache_hits": 0, "cache_misses": 0}
+    inflight: set[str] = set()
+
+    async def warm(key: str) -> None:
+        if cache is None or key in inflight:
+            return
+        inflight.add(key)
+        try:
+            prov, _, tid = key.partition(":")
+            await cache.prefetch(Track(key=key, provider=prov, id=tid, title="", artist="", album="",
+                                       duration_ms=0), res(), client=http())
+        except Exception:  # background warm-up must never take the app down
+            pass
+        finally:
+            inflight.discard(key)
 
     def auth(t: str) -> None:
         if not hmac.compare_digest(t.encode(), token.encode()):
@@ -94,9 +109,25 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
                              "bitDepth": i.bit_depth, "headers": r.headers},
                             headers={"Cache-Control": "private, max-age=30"})
 
-    @app.get("/addon/{t}/audio/{id:path}")
-    async def audio(t: str, id: str, request: Request):
+    @app.get("/addon/{t}/prefetch/{id:path}", status_code=202)
+    async def prefetch(t: str, id: str, tasks: BackgroundTasks):
         auth(t)
+        if cache is None:
+            raise HTTPException(501, "cache disabled")
+        if cache.get(id) is not None:
+            return {"status": "cached"}
+        tasks.add_task(warm, id)
+        return {"status": "queued"}
+
+    @app.get("/addon/{t}/audio/{id:path}")
+    async def audio(t: str, id: str, request: Request, tasks: BackgroundTasks):
+        auth(t)
+        if cache is not None and (hit := cache.get(id)) is not None:
+            app.state.stats["cache_hits"] += 1
+            # Cache only ever holds verified FLAC; FileResponse serves Range natively.
+            return FileResponse(hit, media_type="audio/flac", headers={"Cache-Control": "private, max-age=60",
+                                                                      "X-Cache": "hit"})
+        app.state.stats["cache_misses"] += 1
         r = await resolve_or_404(id)
         v = await verdict(id, r)
         up_headers = {**r.headers, "Accept-Encoding": "identity"}
@@ -115,20 +146,17 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         # Only ever claim audio/flac for bytes verified as FLAC.
         ctype = _MIME.get(v.format, "application/octet-stream") if v.format in ("flac", "mp4") \
             else "application/octet-stream"
+        if cache is not None and v.ok:
+            tasks.add_task(warm, id)  # whole file lands in cache for the next request
+        tasks.add_task(up.aclose)
+        headers["X-Cache"] = "miss"
         return StreamingResponse(up.aiter_bytes(), status_code=up.status_code, headers=headers,
-                                 media_type=ctype, background=_Close(up))
+                                 media_type=ctype, background=tasks)
 
     return app
 
 
-class _Close:
-    def __init__(self, resp: httpx.Response):
-        self.resp = resp
-
-    async def __call__(self):
-        await self.resp.aclose()
-
-
 def factory() -> FastAPI:
     """uvicorn --factory origin.app:factory"""
-    return create_app()
+    from .cache import Cache
+    return create_app(cache=Cache())
