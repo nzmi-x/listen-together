@@ -16,9 +16,10 @@ from pydantic import BaseModel, Field
 from . import flac
 from .cache import Cache
 from .library import Library
-from .resolver import Resolved, Resolver, Track, find_candidates
+from .resolver import NoProvider, Resolved, Resolver, Track, find_candidates
 
 MAX_VERIFY = 3  # candidates verified per group
+LOSSY_FORMATS = {"mp4", "mp3", "ogg"}  # known lossy containers: worth keeping if nothing lossless exists
 
 
 class IngestRequest(BaseModel):
@@ -50,7 +51,7 @@ def is_better(new: dict | None, old: dict | None) -> bool:
 class Found:
     track: Track
     resolved: Resolved
-    info: flac.StreamInfo
+    info: flac.StreamInfo | None  # None: lossy
     label: str
 
 
@@ -59,25 +60,34 @@ class Ingestor:
         self.resolver, self.cache, self.library, self.http = resolver, cache, library, client
         self.busy: set[str] = set()
 
-    async def _best_flac(self, req_meta: dict) -> Found | None:
+    async def _find(self, meta: dict) -> tuple[Found | None, Found | None]:
+        """(best FLAC, first lossy-but-reachable copy). Each candidate goes through the resolver's provider
+        fallback, so a Qobuz track the rights holder blocks can still be served from another provider."""
         groups = await find_candidates(
-            self.resolver, isrc=req_meta.get("isrc"), title=req_meta["title"], artist=req_meta["artist"],
-            duration_ms=req_meta["durationMs"])
+            self.resolver, isrc=meta.get("isrc"), title=meta["title"], artist=meta["artist"],
+            duration_ms=meta["durationMs"])
+        lossy: Found | None = None
         for label, tracks in groups:
             best: Found | None = None
             for t in tracks[:MAX_VERIFY]:
                 try:
-                    r = await self.resolver.resolve(t.key)
-                except (KeyError, httpx.HTTPError, ValueError):
+                    r = await self.resolver.resolve(t.key, hint=t)
+                except (KeyError, httpx.HTTPError, ValueError, NoProvider):
                     continue
+                via = f"{label}:{t.key}" + (f"@{r.provider}" if r.provider and r.provider != t.provider else "")
                 v = await flac.verify(r.url, r.headers, client=self.http)
                 if not v.ok:
+                    if lossy is None and v.format in LOSSY_FORMATS:
+                        lossy = Found(t, r, None, via)
                     continue
                 if best is None or (v.info.bit_depth, v.info.sample_rate) > (best.info.bit_depth, best.info.sample_rate):
-                    best = Found(t, r, v.info, f"{label}:{t.key}")
+                    best = Found(t, r, v.info, via)
             if best:
-                return best
-        return None
+                return best, lossy
+        return None, lossy
+
+    async def _best_flac(self, meta: dict) -> Found | None:
+        return (await self._find(meta))[0]
 
     async def _store(self, key: str, url: str, headers: dict, *, info: flac.StreamInfo | None,
                      source: str, meta: dict) -> dict:
@@ -98,7 +108,7 @@ class Ingestor:
             return 409, {"status": "busy", "key": req.key}
         self.busy.add(lock)
         try:
-            found = await self._best_flac(meta)
+            found, lossy = await self._find(meta)
             try:
                 if found:
                     key = req.key or found.track.key
@@ -113,6 +123,13 @@ class Ingestor:
                     e = await self._store(key, req.sourceUrl, req.headers, info=v.info if v.ok else None,
                                           source="sourceUrl", meta=meta)
                     return 200, {"status": "ingested" if v.ok else "lossy", "quality": e["quality"], "key": key}
+                if lossy:  # nothing lossless anywhere: keep the best lossy copy, flagged so it can be upgraded
+                    key = req.key or lossy.track.key
+                    if (e := self.library.get(key)) and e["lossy"]:
+                        return 200, {"status": "lossy", "quality": None, "key": key}
+                    e = await self._store(key, lossy.resolved.url, lossy.resolved.headers, info=None,
+                                          source=lossy.label, meta=meta)
+                    return 200, {"status": "lossy", "quality": None, "key": key}
             except httpx.HTTPError as ex:
                 return 502, {"status": "failed", "error": str(ex) or type(ex).__name__}
             return 404, {"status": "not_found"}

@@ -30,16 +30,20 @@ class StreamInfo:
 @dataclass(frozen=True)
 class Verdict:
     ok: bool
-    format: str  # "flac" | "mp4" | "unknown"
+    format: str  # "flac" | "mp4" | "mp3" | "ogg" | "unknown"
     info: StreamInfo | None = None
 
 
 def sniff(data: bytes) -> str:
-    """Return "flac", "mp4" or "unknown" from the first bytes of a file."""
+    """Return "flac", "mp4", "mp3", "ogg" or "unknown" from the first bytes of a file."""
     if data[:4] == MAGIC:
         return "flac"
     if data[4:8] == b"ftyp":
         return "mp4"
+    if data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0):
+        return "mp3"
+    if data[:4] == b"OggS":
+        return "ogg"
     return "unknown"
 
 

@@ -39,7 +39,8 @@ def test_sniff():
     assert flac.sniff(b"fLaC\x00") == "flac"
     assert flac.sniff(b"\x00\x00\x00\x1cftypisom") == "mp4"
     assert flac.sniff(b"\x00\x00\x00\x1cftypM4A ") == "mp4"
-    assert flac.sniff(b"ID3\x03") == "unknown"
+    assert flac.sniff(b"ID3\x03") == "mp3"
+    assert flac.sniff(b"OggS\x00") == "ogg" and flac.sniff(b"\x00\x00\x00\x00") == "unknown"
 
 
 async def _verify(body: bytes):

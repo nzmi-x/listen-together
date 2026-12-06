@@ -15,7 +15,7 @@ class FakeResolver:
         return [Track(key=k, provider="mono", id=k.split(":")[1], title=k, artist="a", album="", duration_ms=1)
                 for k in self.t]
 
-    async def resolve(self, key):
+    async def resolve(self, key, hint=None):
         return Resolved(url="http://up" + self.t[key], headers={"X-Up": "1"})
 
 

@@ -12,10 +12,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 
 from . import flac
 from .ingest import IngestRequest, Ingestor
-from .resolver import Resolver, Track
+from .resolver import NoProvider, Resolver, Track
 
 _FORWARD = ("content-range", "content-length", "accept-ranges", "etag", "last-modified")
-_MIME = {"flac": "audio/flac", "mp4": "audio/mp4"}
+_MIME = {"flac": "audio/flac", "mp4": "audio/mp4", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
 
 
 def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: str | None = None,
@@ -75,11 +75,25 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             return v
         return memo[key]
 
-    async def resolve_or_404(key: str):
+    def make_hint(key: str, title, artist, duration_ms, isrc) -> Track | None:
+        """Optional ?title=&artist=&durationMs=[&isrc=] so fallback works for a key this process never saw in a search."""
+        if not (title and artist and duration_ms is not None):
+            return None
+        prov, _, tid = key.partition(":")
+        return Track(key=key, provider=prov, id=tid, title=title[:300], artist=artist[:300], album="",
+                     duration_ms=max(int(duration_ms), 0), isrc=(isrc or None))
+
+    async def resolve_or_404(key: str, hint: Track | None = None):
         try:
-            return await res().resolve(key)
+            return await (res().resolve(key, hint=hint) if hint else res().resolve(key))
+        except NoProvider:
+            raise  # -> the handler below: 404 with the `tried` list
         except (KeyError, httpx.HTTPError, ValueError) as e:
             raise HTTPException(404, f"cannot resolve {key}: {e}")
+
+    @app.exception_handler(NoProvider)
+    async def no_provider(_req: Request, e: NoProvider):
+        return JSONResponse(e.body(), status_code=404, headers={"Cache-Control": "no-store"})
 
     @app.get("/healthz")
     async def healthz():
@@ -101,9 +115,10 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         return JSONResponse({"tracks": [x.to_json() for x in tracks]}, headers={"Cache-Control": "public, max-age=60"})
 
     @app.api_route("/addon/{t}/stream/{id:path}", methods=["GET", "HEAD"])
-    async def stream(t: str, id: str, request: Request):
+    async def stream(t: str, id: str, request: Request, title: str | None = None, artist: str | None = None,
+                     durationMs: int | None = None, isrc: str | None = None):
         auth(t)
-        r = await resolve_or_404(id)
+        r = await resolve_or_404(id, make_hint(id, title, artist, durationMs, isrc))
         v = await verdict(id, r)
         if not v.ok:
             return JSONResponse({"error": "upstream bytes failed lossless verification", "detected": v.format}, status_code=502,
@@ -111,7 +126,8 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         i = v.info
         quality = f"{i.bit_depth}-bit/{i.sample_rate / 1000:g}kHz"
         body = json.dumps({"url": r.url, "format": "flac", "quality": quality, "sampleRate": i.sample_rate,
-                           "bitDepth": i.bit_depth, "headers": r.headers}, separators=(",", ":")).encode()
+                           "bitDepth": i.bit_depth, "headers": r.headers,
+                           "provider": r.provider or id.partition(":")[0]}, separators=(",", ":")).encode()
         headers = {"Cache-Control": "private, max-age=30", "Content-Length": str(len(body))}
         # HEAD: identical status/headers to GET, empty body.
         return Response(b"" if request.method == "HEAD" else body, media_type="application/json", headers=headers)
@@ -127,7 +143,8 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         return {"status": "queued"}
 
     @app.api_route("/addon/{t}/audio/{id:path}", methods=["GET", "HEAD"])
-    async def audio(t: str, id: str, request: Request, tasks: BackgroundTasks):
+    async def audio(t: str, id: str, request: Request, tasks: BackgroundTasks, title: str | None = None,
+                    artist: str | None = None, durationMs: int | None = None, isrc: str | None = None):
         auth(t)
         if cache is not None and (hit := cache.get(id)) is not None:
             app.state.stats["cache_hits"] += 1
@@ -135,7 +152,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             return FileResponse(hit, media_type="audio/flac", headers={"Cache-Control": "private, max-age=60",
                                                                       "X-Cache": "hit"})
         app.state.stats["cache_misses"] += 1
-        r = await resolve_or_404(id)
+        r = await resolve_or_404(id, make_hint(id, title, artist, durationMs, isrc))
         v = await verdict(id, r)
         up_headers = {**r.headers, "Accept-Encoding": "identity"}
         if rng := request.headers.get("range"):
@@ -152,8 +169,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         headers = {k: up.headers[k] for k in _FORWARD if k in up.headers}
         headers["Cache-Control"] = "private, max-age=60"
         # Only ever claim audio/flac for bytes verified as FLAC.
-        ctype = _MIME.get(v.format, "application/octet-stream") if v.format in ("flac", "mp4") \
-            else "application/octet-stream"
+        ctype = _MIME.get(v.format, "application/octet-stream")
         if head:  # same status/headers as GET (content-length, accept-ranges, ...), no body
             await up.aclose()
             headers["X-Cache"] = "miss"

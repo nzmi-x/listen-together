@@ -34,7 +34,7 @@ class StubResolver:
     async def search(self, q):
         return await self.search_primary(q)
 
-    async def resolve(self, key):
+    async def resolve(self, key, hint=None):
         return Resolved(url="http://up" + self.files[key.split(":")[1]], headers={})
 
 
