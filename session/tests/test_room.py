@@ -192,14 +192,25 @@ def test_snapshot_validates_against_protocol_model():
     assert p.State.model_validate(s).you == "a"
 
 
-def test_join_and_leave_events_target_everyone_including_the_joiner():
+def test_join_goes_to_others_leave_goes_to_all_remaining():
     r = Room(code="X")
     ev = r.apply({"type": "join", "name": "A"}, 0, "a")
-    assert [(t, m["type"]) for t, m in ev] == [("all", "state")] and ev[0][1]["name"] == "A"
+    assert [(t, m["type"]) for t, m in ev] == [("others", "state")] and ev[0][1]["name"] == "A"
     ev = r.apply({"type": "join", "name": "B"}, 1, "b")
-    assert ev[0][0] == "all" and [m["name"] for m in ev[0][1]["members"]] == ["A", "B"]
-    ev = r.apply({"type": "join", "name": "B2"}, 2, "b")  # same-seat rejoin is a broadcast too
-    assert ev[0][0] == "all" and [m["name"] for m in ev[0][1]["members"]] == ["A", "B2"]
+    assert ev[0][0] == "others" and [m["name"] for m in ev[0][1]["members"]] == ["A", "B"]
+    ev = r.apply({"type": "join", "name": "B2"}, 2, "b")  # same-seat rejoin: still never echoed to the rejoiner
+    assert ev[0][0] == "others" and [m["name"] for m in ev[0][1]["members"]] == ["A", "B2"]
     ev = r.apply({"type": "leave"}, 3, "b")
-    assert ev[0][0] == "all" and [m["name"] for m in ev[0][1]["members"]] == ["A"]
+    assert ev[0][0] == "all" and [m["name"] for m in ev[0][1]["members"]] == ["A"]  # the leaver is already gone
     assert r.snapshot(4)["hostName"] == "A"
+    # hello is the one answer a client gets for itself
+    ev = r.apply({"type": "hello"}, 5, "a")
+    assert [(t, m["type"]) for t, m in ev] == [("sender", "state")]
+
+
+def test_queue_add_and_remove_answer_with_queue_events_only():
+    r = room(n=0)
+    ev = r.apply({"type": "queue.add", "tracks": [T(1)]}, 0, "a")
+    assert [(t, m["type"]) for t, m in ev] == [("all", "queue")] and len(ev[0][1]["queue"]) == 1
+    ev = r.apply({"type": "queue.remove", "index": 0}, 1, "a")  # idle room: nothing else changed
+    assert [(t, m["type"]) for t, m in ev] == [("all", "queue")] and ev[0][1]["queue"] == []

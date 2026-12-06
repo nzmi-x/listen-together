@@ -7,7 +7,7 @@ Snapshots and `timeline` events expose the *anchors* (positionMs, at), not a
 position sampled at send time, so a reconnect receives the identical timeline.
 
 `apply` returns a list of events `(target, message_dict)` with target one of
-"all" (every member, sender included), "others", "sender". Failures are `error` events, never exceptions.
+"all", "others" (every member but the sender), "sender". Failures are `error` events, never exceptions.
 """
 from __future__ import annotations
 
@@ -160,8 +160,9 @@ class Room:
             self.host_id = sender
         if not self.name:
             self.name = name
-        # Everyone, the joiner included: members must be live on every device.
-        return [("all", self.snapshot(now_ms))]
+        # Others only. The joiner gets its snapshot from `hello` alone, so a client sees exactly one
+        # state per membership change and never a stale copy of one it has already moved past.
+        return [("others", self.snapshot(now_ms))]
 
     def _leave(self, sender: str, now_ms: int) -> list[Event]:
         if not self.has_member(sender):
@@ -196,14 +197,17 @@ class Room:
         if index < self.index:
             self.index -= 1
         elif index == self.index:  # removed the current track
+            moved = self.playing or self.anchor_pos_ms != 0  # does anyone's timeline change?
             if self.index < len(self.queue):
                 if self.playing:
                     out.append(self._start(self.index, now_ms))
                 else:
                     self.anchor_pos_ms, self.anchor_at_ms = 0, now_ms
-                    out.append(self._timeline())
+                    if moved:
+                        out.append(self._timeline())
             else:
                 self.index = max(len(self.queue) - 1, 0)
                 self._stop(now_ms)
-                out.append(self._timeline())
+                if moved:
+                    out.append(self._timeline())
         return out

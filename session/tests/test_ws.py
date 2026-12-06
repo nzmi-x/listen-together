@@ -164,7 +164,6 @@ def test_host_leaves_and_earliest_member_is_promoted(env):
 def test_garbage_frames_do_not_kill_connection(env):
     c, _, _ = env
     with c.websocket_connect("/ws?room=new") as ws:
-        assert ws.receive_json()["type"] == "state"  # the join broadcast reaches the joiner too
         ws.send_text("not json")
         assert ws.receive_json()["code"] == "bad_message"
         ws.send_text("[1]")
@@ -180,50 +179,106 @@ def names(s):
     return [m["name"] for m in s["members"]]
 
 
-def test_two_clients_see_two_members_after_join_and_one_after_leave(env):
+def until_pong(ws):
+    """Everything the server sends before it answers a ping: proves nothing extra is queued."""
+    ws.send_json({"type": "ping", "t0": 0})
+    out = []
+    while (m := ws.receive_json())["type"] != "pong":
+        out.append(m)
+    return out
+
+
+def hello(ws):
+    """hello -> the state reply. Asserts that it is the only message produced."""
+    ws.send_json({"type": "hello"})
+    m = ws.receive_json()
+    assert m["type"] == "state", m
+    return m
+
+
+def test_exact_event_sequence_for_one_socket_and_a_joiner(env):
     c, _, _ = env
     code = new_room(c)
     with c.websocket_connect(f"/ws?room={code}&name=Ann") as a:
-        s = a.receive_json()  # joiner sees itself at once, without sending hello
-        assert s["type"] == "state" and names(s) == ["Ann"] and s["you"] == s["hostId"]
+        assert until_pong(a) == []                         # connecting sends nothing on its own
+        s = hello(a)                                       # hello -> state
+        assert names(s) == ["Ann"] and s["you"] == s["hostId"]
+        a.send_json({"type": "queue.add", "tracks": [T]})  # queue.add -> queue, not state
+        q = a.receive_json()
+        assert q["type"] == "queue" and len(q["queue"]) == 1 and q["queue"][0]["key"] == T["key"]
+        a.send_json({"type": "queue.remove", "index": 0})  # queue.remove -> queue (empty), nothing else
+        q = a.receive_json()
+        assert q["type"] == "queue" and q["queue"] == []
+        assert until_pong(a) == []                         # no stale state, no stray timeline
+
         with c.websocket_connect(f"/ws?room={code}&name=Bob") as b:
-            sb = b.receive_json()  # the joiner sees BOTH members in its own first state
-            assert sb["type"] == "state" and names(sb) == ["Ann", "Bob"]
-            sa = a.receive_json()  # existing member learns about the newcomer
-            assert sa["type"] == "state" and names(sa) == ["Ann", "Bob"]
-            # same snapshot, but each recipient gets its own member id in `you`
-            assert sa["you"] == s["you"] and sb["you"] != sa["you"]
-            assert {m["id"] for m in sa["members"]} == {sa["you"], sb["you"]}
-            assert {k: v for k, v in sa.items() if k != "you"} == {k: v for k, v in sb.items() if k != "you"}
-        left = a.receive_json()  # Bob disconnects -> broadcast to the remaining member
+            ja = a.receive_json()                          # first client: state with 2 members
+            assert ja["type"] == "state" and names(ja) == ["Ann", "Bob"] and ja["you"] == s["you"]
+            assert until_pong(b) == []                     # the joiner got nothing from the join itself
+            sb = hello(b)                                  # ...its one state comes from hello
+            assert names(sb) == ["Ann", "Bob"] and sb["you"] != ja["you"]
+            assert until_pong(b) == []                     # and no duplicate follows
+            assert until_pong(a) == []                     # hello did not echo to the first client
+            assert {k: v for k, v in ja.items() if k not in ("you", "serverTime")} == \
+                {k: v for k, v in sb.items() if k not in ("you", "serverTime")}
+        left = a.receive_json()                            # Bob leaves: exactly one state to Ann
         assert left["type"] == "state" and names(left) == ["Ann"] and left["you"] == s["you"]
+        assert until_pong(a) == []
 
 
-def test_three_members_every_join_and_leave_reaches_everyone(env):
+def test_queue_mutations_never_answer_with_state(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=Ann") as a, c.websocket_connect(f"/ws?room={code}&name=Bob") as b:
+        hello(a)
+        hello(b)
+        until_pong(a), until_pong(b)
+        a.send_json({"type": "queue.add", "tracks": [T, {**T, "key": "qobuz:2"}]})
+        a.send_json({"type": "queue.remove", "index": 1})
+        a.send_json({"type": "play", "index": 0})
+        seen_a = until_pong(a)
+        seen_b = until_pong(b)
+        for seen in (seen_a, seen_b):  # both members see identical queue/track events and no state
+            assert [m["type"] for m in seen] == ["queue", "queue", "track"]
+            assert [len(m["queue"]) for m in seen[:2]] == [2, 1]
+
+
+def test_removing_the_current_track_only_emits_timeline_when_it_changes_anything(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=Ann") as a:
+        hello(a)
+        a.send_json({"type": "queue.add", "tracks": [T]})
+        a.send_json({"type": "play", "index": 0})
+        a.send_json({"type": "queue.remove", "index": 0})  # was playing: the room stops, so say so
+        types = [m["type"] for m in until_pong(a)]
+        assert types == ["queue", "track", "queue", "timeline"]
+
+
+def test_three_members_every_join_and_leave_reaches_the_others_once(env):
     c, _, _ = env
     code = new_room(c)
     with c.websocket_connect(f"/ws?room={code}&name=A") as a, c.websocket_connect(f"/ws?room={code}&name=B") as b:
+        hello(a), hello(b)
+        until_pong(a), until_pong(b)
         with c.websocket_connect(f"/ws?room={code}&name=C") as cc:
-            assert names(cc.receive_json()) == ["A", "B", "C"]
-            for ws in (a, b):
-                last = None
-                while True:  # drain to the newest state
-                    last = ws.receive_json()
-                    if names(last) == ["A", "B", "C"]:
-                        break
-                assert last["type"] == "state"
-        assert names(drain_until(a, "state")) == ["A", "B"]
-        assert names(drain_until(b, "state")) == ["A", "B"]
+            assert names(hello(cc)) == ["A", "B", "C"] and until_pong(cc) == []
+            for ws in (a, b):  # exactly one state each, already naming the newcomer
+                got = until_pong(ws)
+                assert [m["type"] for m in got] == ["state"] and names(got[0]) == ["A", "B", "C"]
+        for ws in (a, b):  # C left: exactly one state each
+            got = until_pong(ws)
+            assert [m["type"] for m in got] == ["state"] and names(got[0]) == ["A", "B"]
 
 
 def test_state_has_room_name_and_host_name(env):
     c, _, _ = env
     code = new_room(c)
     with c.websocket_connect(f"/ws?room={code}&name=Naz") as a:
-        s = a.receive_json()
+        s = hello(a)
         assert s["name"] == "Naz" and s["hostName"] == "Naz"
         with c.websocket_connect(f"/ws?room={code}&name=Guest") as b:
-            sb = b.receive_json()
+            sb = hello(b)
             assert sb["name"] == "Naz" and sb["hostName"] == "Naz"  # a guest sees the room's labels
             a.close()
             left = drain_until(b, "state")
@@ -239,11 +294,14 @@ def test_state_without_names_stays_valid_for_old_clients():
     p.State.model_validate({k: v for k, v in s.items() if k not in ("name", "hostName")})  # old payload shape
 
 
-def test_rename_via_hello_updates_host_name(env):
+def test_rename_via_hello_updates_host_name_for_everyone(env):
     c, _, _ = env
     code = new_room(c)
-    with c.websocket_connect(f"/ws?room={code}&name=guest") as a:
-        a.receive_json()
+    with c.websocket_connect(f"/ws?room={code}&name=guest") as a, c.websocket_connect(f"/ws?room={code}&name=Bob") as b:
+        hello(a), hello(b)
+        until_pong(a), until_pong(b)
         a.send_json({"type": "hello", "name": "Naz"})
-        s = drain_until(a, "state")
-        assert s["hostName"] == "Naz" and s["name"] == "guest"  # label is fixed at open, host name is live
+        s = a.receive_json()
+        assert s["type"] == "state" and s["hostName"] == "Naz" and s["name"] == "guest"  # label fixed at open
+        assert names(b.receive_json())[0] == "Naz"  # others hear the rename once
+        assert until_pong(a) == [] and until_pong(b) == []
