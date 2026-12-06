@@ -60,18 +60,43 @@ def test_policy_matrix(world, policy, status, has_token):
             assert "knock" not in seen
 
 
-def test_non_friend_and_unknown_room(world):
+@pytest.mark.parametrize("policy,status,has_token", [
+    (None, "pending", False), ("always", "admitted", True), ("ask", "pending", False), ("never", "denied", False)])
+def test_any_registered_identity_may_knock_and_the_policy_decides_with_no_friendship(world, policy, status,
+                                                                                    has_token):
+    host, stranger = world.user("Host"), world.user("Stranger")        # never invited, never accepted
+    if policy:
+        world.policy(host, stranger, policy)
+    ctx, ws, code = setup_room(world, host)
+    with ctx:
+        j = world.knock(stranger, code).json()
+        assert j["status"] == status and (j["token"] is not None) == has_token      # unset policy = ask
+        if status == "pending":
+            assert drain(ws, "knock")["from"] == {"userId": stranger["userId"], "name": "Stranger"}
+
+
+def test_unknown_room_and_unregistered_callers_are_rejected(world):
     host, stranger = world.user("Host"), world.user("Stranger")
     ctx, ws, code = setup_room(world, host)
     with ctx:
-        assert world.knock(stranger, code).json() == {"status": "denied", "token": None}
         assert world.knock(stranger, "BCDFGH").status_code == 404
-        # nothing reached the host
+        assert world.c.post(f"/rooms/{code}/knock").status_code == 401
+        assert world.c.post(f"/rooms/{code}/knock", headers={"X-Device-Token": "0" * 32}).status_code == 401
         ws.send_json({"type": "ping", "t0": 1})
         types = []
         while (m := ws.receive_json())["type"] != "pong":
             types.append(m["type"])
         assert "knock" not in types
+
+
+def test_invites_still_work_but_no_longer_gate_knocking(world):
+    host, guest = world.user("Host"), world.user("Guest")
+    ctx, ws, code = setup_room(world, host)
+    with ctx:
+        assert world.knock(guest, code).json()["status"] == "pending"            # works without an invite
+        world.befriend(host, guest)                                              # the legacy endpoints still succeed
+        world.policy(host, guest, "never")
+        assert world.knock(guest, code).json() == {"status": "denied", "token": None}   # policy, not the edge, decides
 
 
 def test_anonymous_host_denies_everyone(world):
@@ -230,14 +255,14 @@ def test_repeated_knock_while_pending_prompts_host_once(world):
         assert "knock" not in types
 
 
-def test_unfriending_cancels_pending_knock_and_tokens(world):
+def test_deleting_a_policy_cancels_tokens_and_the_person_falls_back_to_ask(world):
     host, guest, ctx, ws, code = ask_world(world)
     world.policy(host, guest, "always")
     with ctx:
         tok = world.knock(guest, code).json()["token"]
         world.c.delete(f"/friends/{guest['userId']}", headers=host["h"])
         assert world.c.post(f"/rooms/{code}/admit", json={"token": tok}, headers=guest["h"]).status_code == 403
-        assert world.knock(guest, code).json()["status"] == "denied"
+        assert world.knock(guest, code).json()["status"] == "pending"          # default ask, not denied
 
 
 # ---- rate limit --------------------------------------------------------------------------------------
@@ -354,27 +379,27 @@ def test_never_listening_null_for_viewer_row_policy_never(world):
         assert row["policy"] == "never" and row["listening"] is None
 
 
-def test_friend_in_a_strangers_room_is_not_disclosed(world):
+def test_listening_follows_the_room_owners_policy_for_the_viewer(world):
     owner, friend, viewer = world.user("Owner"), world.user("Friend"), world.user("Viewer")
-    world.befriend(viewer, friend)  # viewer is NOT a friend of the room's owner
-    world.befriend(owner, friend)
+    world.policy(owner, viewer, "never")                      # the owner does not want the viewer to see their room
     ctx, ws, code = setup_room(world, owner)
     with ctx, world.c.websocket_connect(f"/ws?room={code}&user={friend['userId']}&token={friend['deviceToken']}"):
         r = world.c.get("/friends", headers=viewer["h"])
-        assert r.json()["friends"][0]["online"] is True
-        assert r.json()["friends"][0]["listening"] is None and code not in r.text
-        world.befriend(owner, viewer)  # once the owner befriends the viewer (default "ask") it shows
+        row = next(x for x in r.json()["friends"] if x["userId"] == friend["userId"])
+        assert row["online"] is True and row["listening"] is None and code not in r.text
+        world.policy(owner, viewer, "ask")                    # back to the default: now it shows
         assert world.friends(viewer)[friend["userId"]]["listening"]["roomCode"] == code
 
 
-def test_unfriended_viewer_sees_nothing(world):
+def test_deleting_a_never_restores_the_default_and_listening_shows_again(world):
     host, guest = world.user("Host"), world.user("Guest")
-    world.befriend(host, guest)
+    world.policy(guest, host, "never")                        # the viewer hides the host from themselves
     ctx, ws, code = setup_room(world, host)
     with ctx:
-        world.c.delete(f"/friends/{host['userId']}", headers=guest["h"])
         r = world.c.get("/friends", headers=guest["h"])
-        assert r.json() == {"friends": []} and code not in r.text
+        assert world.friends(guest)[host["userId"]]["listening"] is None and code not in r.text
+        world.c.delete(f"/friends/{host['userId']}", headers=guest["h"])
+        assert world.friends(guest)[host["userId"]]["listening"]["roomCode"] == code
 
 
 # ---- websocket auth -------------------------------------------------------------------------------------------------

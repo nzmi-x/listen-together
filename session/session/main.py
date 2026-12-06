@@ -253,7 +253,7 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             owner = reg.owner_of(room) if room else None
             if owner is None or owner == viewer:
                 continue
-            if friends.policy(owner, viewer) in (None, "never"):  # the room's owner decides who sees it
+            if friends.policy(owner, viewer) == "never":  # the room's owner decides who sees it
                 continue
             t = room.current_track()
             return {"roomCode": code, "title": t.title if t else None, "artist": t.artist if t else None,
@@ -262,11 +262,12 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
 
     @app.get("/friends")
     async def friends_list(me: str = Depends(authed)):
+        """Everyone registered on this server except the caller. There is no friendship step."""
         now = clock()
         out = []
-        for fid in friends.friends_of(me):
+        for fid in list(store.data["users"]):
             u = identity.get(fid)
-            if u is None:
+            if fid == me or u is None:
                 continue
             out.append({"userId": fid, "name": u["name"], "online": presence.online(fid, now),
                         "policy": friends.policy(me, fid), "listening": listening_for(me, fid, now)})
@@ -305,8 +306,10 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             raise HTTPException(429, "too many knocks", headers={"Retry-After": "60"})
         if host == me:
             return {"status": "admitted", "token": knocks.issue(room.code, me, me, now)}
-        policy = friends.policy(host, me) if host else None  # None: stranger or anonymous host
-        if policy in (None, "never"):
+        # Any registered identity may knock; the host's policy for that person decides (default "ask").
+        # An anonymous host (no user=) has no policies and admits nobody.
+        policy = friends.policy(host, me) if host else "never"
+        if policy == "never":
             return {"status": "denied", "token": None}
         if policy == "always":
             return {"status": "admitted", "token": knocks.issue(room.code, me, host, now)}
@@ -346,12 +349,9 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         if not msg.once:  # "always allow": persist before admitting
             try:
                 friends.set_policy(host_user, msg.to, "always")
-            except FriendError:  # unfriended while the knock was pending
+            except FriendError:  # the knocker no longer exists
                 await to_user(msg.to, p.KnockResult(status="denied").model_dump(exclude_none=True))
                 return []
-        elif not friends.is_friend(host_user, msg.to):
-            await to_user(msg.to, p.KnockResult(status="denied").model_dump(exclude_none=True))
-            return []
         tok = knocks.issue(r.code, msg.to, host_user, now)
         await to_user(msg.to, p.KnockResult(status="admitted", token=tok).model_dump(exclude_none=True))
         return []

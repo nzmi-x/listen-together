@@ -106,7 +106,7 @@ def test_invite_code_is_single_use(world):
     code = world.c.post("/friends/invite", headers=a["h"]).json()["code"]
     assert world.c.post("/friends/accept", json={"code": code}, headers=b["h"]).status_code == 200
     assert world.c.post("/friends/accept", json={"code": code}, headers=c["h"]).status_code == 404
-    assert world.friends(c) == {}
+    assert not world.app.state.friends.is_friend(c["userId"], a["userId"])   # no edge (and none needed to be listed)
 
 
 def test_invite_code_expires_after_24h(world):
@@ -148,34 +148,65 @@ def test_active_invites_are_capped(world):
 
 
 # ---- policy / delete --------------------------------------------------------------------
-def test_policy_is_per_direction_and_validated(world):
+def test_policy_is_per_direction_and_validated_with_no_friendship(world):
     a, b = world.user("A"), world.user("B")
-    world.befriend(a, b)
-    world.policy(a, b, "never")
+    world.policy(a, b, "never")                                   # no invite, no accept
     assert world.friends(a)[b["userId"]]["policy"] == "never"
-    assert world.friends(b)[a["userId"]]["policy"] == "ask"  # B's own policy for A is untouched
+    assert world.friends(b)[a["userId"]]["policy"] == "ask"      # B's own policy for A is untouched
     for bad in ("sometimes", "", None):
         assert world.c.post(f"/friends/{b['userId']}/policy", json={"policy": bad}, headers=a["h"]).status_code == 422
-    c = world.user("C")
-    assert world.c.post(f"/friends/{c['userId']}/policy", json={"policy": "always"}, headers=a["h"]).status_code == 404
+    unknown = world.c.post("/friends/00000000-0000-0000-0000-000000000000/policy", json={"policy": "always"},
+                           headers=a["h"])
+    assert unknown.status_code == 404
+    assert world.c.post(f"/friends/{a['userId']}/policy", json={"policy": "always"}, headers=a["h"]).status_code == 404  # self
 
 
-def test_delete_friend_drops_both_directions(world):
+def test_delete_removes_my_policy_for_that_person_and_they_fall_back_to_ask(world):
     a, b = world.user("A"), world.user("B")
-    world.befriend(a, b)
+    world.policy(a, b, "never")
+    world.policy(b, a, "always")
     assert world.c.delete(f"/friends/{b['userId']}", headers=a["h"]).json() == {"ok": True}
-    assert world.friends(a) == {} and world.friends(b) == {}
-    assert world.c.post(f"/friends/{a['userId']}/policy", json={"policy": "always"}, headers=b["h"]).status_code == 404
-    assert world.c.delete(f"/friends/{b['userId']}", headers=a["h"]).json() == {"ok": True}  # idempotent
-    world.befriend(b, a)  # can re-add, and starts from the default policy again
-    assert world.friends(a)[b["userId"]]["policy"] == "ask"
+    assert world.friends(a)[b["userId"]]["policy"] == "ask"       # still listed, back to the default
+    assert world.friends(b)[a["userId"]]["policy"] == "always"    # B's setting is B's own
+    assert world.c.delete(f"/friends/{b['userId']}", headers=a["h"]).json() == {"ok": True}   # idempotent
+    world.policy(a, b, "ask")                                      # setting the default needs no stored row
+    assert world.app.state.friends.store.data["policies"].get(a["userId"]) is None
+
+
+def test_friends_lists_every_other_registered_user_with_default_ask_and_never_the_caller(world):
+    me, ann, bob = world.user("Me"), world.user("Ann"), world.user("Bob")
+    rows = world.c.get("/friends", headers=me["h"]).json()["friends"]
+    assert {r["userId"] for r in rows} == {ann["userId"], bob["userId"]} and me["userId"] not in {r["userId"] for r in rows}
+    assert all(set(r) == {"userId", "name", "online", "policy", "listening"} for r in rows)
+    assert all(r["policy"] == "ask" and r["online"] is False and r["listening"] is None for r in rows)
+    assert {r["userId"] for r in world.c.get("/friends", headers=ann["h"]).json()["friends"]} == {me["userId"], bob["userId"]}
+    assert world.c.get("/friends").status_code == 401                # still needs a registered identity
+
+
+def test_a_user_id_that_does_not_exist_is_not_listed_or_settable(world):
+    me, ann = world.user("Me"), world.user("Ann")
+    world.app.state.friends.store.data["policies"][me["userId"]] = {"ghost-id": "never"}   # stale row for a gone user
+    ids = {r["userId"] for r in world.c.get("/friends", headers=me["h"]).json()["friends"]}
+    assert ids == {ann["userId"]} and "ghost-id" not in ids
+    assert world.c.post("/friends/ghost-id/policy", json={"policy": "always"}, headers=me["h"]).status_code == 404
+
+
+def test_old_stores_keep_their_policies_when_they_move_to_the_per_person_table(tmp_path):
+    from session.friends import Friends
+    from session.store import JsonStore
+    st = JsonStore(tmp_path / "u.json")
+    st.data["users"] = {"a": {"name": "A"}, "b": {"name": "B"}}
+    st.data["edges"] = {"a|b": {"since": 1, "policy": {"a": "never", "b": "always"}}}
+    f = Friends(st, lambda: 0)
+    assert f.policy("a", "b") == "never" and f.policy("b", "a") == "always" and f.policy("a", "zzz") == "ask"
+    assert JsonStore(tmp_path / "u.json").data["policies"] == {"a": {"b": "never"}, "b": {"a": "always"}}
+    f.remove("a", "b")                                              # the edge going away must not erase B's policy
+    assert f.policy("b", "a") == "always" and f.policy("a", "b") == "ask"
 
 
 def test_friends_list_sorted_online_first_then_name(world):
     me = world.user("Me")
     users = [world.user(n) for n in ("Zed", "amy", "Bob")]
-    for u in users:
-        world.befriend(me, u)
     assert [f["name"] for f in world.c.get("/friends", headers=me["h"]).json()["friends"]] == ["amy", "Bob", "Zed"]
     with world.lobby(users[0]):
         names = [f["name"] for f in world.c.get("/friends", headers=me["h"]).json()["friends"]]

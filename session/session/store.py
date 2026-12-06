@@ -12,13 +12,13 @@ def default_path() -> Path:
 
 
 class JsonStore:
-    """One document: {"users": {...}, "edges": {...}, "invites": {...}}. Mutate under `with store.lock:`
+    """One document: {"users": {...}, "edges": {...}, "invites": {...}, "policies": {...}}. Mutate under `with store.lock:`
     then call `save()`. Writes go to a tmp file (mode 0600) and are os.replace()d into place."""
 
     def __init__(self, path: Path | str | None = None):
         self.path = Path(path) if path else default_path()
         self.lock = threading.RLock()
-        self.data: dict = {"users": {}, "edges": {}, "invites": {}}
+        self.data: dict = {"users": {}, "edges": {}, "invites": {}, "policies": {}}
         try:
             loaded = json.loads(self.path.read_text())
             if isinstance(loaded, dict):

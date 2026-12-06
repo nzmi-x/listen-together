@@ -1,7 +1,8 @@
-"""Friendship edges, per-friend join policy and invite codes.
+"""Per-person join policy, plus the legacy invite codes and friendship edges.
 
-One edge per pair (symmetric lookup). `policy[x]` is *x's* policy for the other person: how x's own
-room treats them ("always" admit, "ask" prompt the host, "never" deny). Default "ask".
+Private-server model: every registered identity is everyone's friend. There is nothing to accept and no
+pending state; `policies[owner][other]` is how *owner's* room treats `other` ("always" admit, "ask" prompt the
+host, "never" deny), default "ask". The invite endpoints still create edges but an edge gates nothing.
 """
 from __future__ import annotations
 
@@ -29,6 +30,22 @@ def _key(a: str, b: str) -> str:
 class Friends:
     def __init__(self, store: JsonStore, clock):
         self.store, self.clock = store, clock
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Policies used to live inside the friendship edge; move them to the per-person table (once)."""
+        pol, changed = self.store.data["policies"], False
+        for k, e in self.store.data["edges"].items():
+            a, b = k.split("|")
+            for owner, other in ((a, b), (b, a)):
+                v = (e.get("policy") or {}).get(owner)
+                if v in POLICIES and v != "ask" and other not in pol.get(owner, {}):
+                    pol.setdefault(owner, {})[other] = v
+                    changed = True
+            if e.get("policy"):
+                e["policy"], changed = {}, True
+        if changed:
+            self.store.save()
 
     # ---- invites -----------------------------------------------------------
     def _purge_invites(self, now: int) -> None:
@@ -64,8 +81,7 @@ class Friends:
                 raise FriendError(400, "cannot accept your own invite")  # code stays valid
             del inv[(code or "").strip().upper()]
             k = _key(uid, i["inviter"])
-            self.store.data["edges"].setdefault(
-                k, {"since": now, "policy": {uid: "ask", i["inviter"]: "ask"}})
+            self.store.data["edges"].setdefault(k, {"since": now, "policy": {}})
             self.store.save()
             return i["inviter"]
 
@@ -81,24 +97,33 @@ class Friends:
     def is_friend(self, a: str, b: str) -> bool:
         return _key(a, b) in self.store.data["edges"]
 
-    def policy(self, owner: str, other: str) -> str | None:
-        """`owner`'s policy for `other`, or None when they are not friends."""
-        e = self.store.data["edges"].get(_key(owner, other))
-        return e["policy"].get(owner, "ask") if e else None
+    def policy(self, owner: str, other: str) -> str:
+        """`owner`'s policy for `other`: always | ask | never. Anyone not set otherwise is "ask"."""
+        return self.store.data["policies"].get(owner, {}).get(other, "ask")
 
     def set_policy(self, owner: str, other: str, policy: str) -> None:
         if policy not in POLICIES:
             raise FriendError(422, "bad policy")
         with self.store.lock:
-            e = self.store.data["edges"].get(_key(owner, other))
-            if e is None:
-                raise FriendError(404, "not a friend")
-            e["policy"][owner] = policy
+            if other == owner or other not in self.store.data["users"]:
+                raise FriendError(404, "unknown user")
+            mine = self.store.data["policies"].setdefault(owner, {})
+            if policy == "ask":  # the default needs no row
+                mine.pop(other, None)
+            else:
+                mine[other] = policy
+            if not mine:
+                self.store.data["policies"].pop(owner, None)
             self.store.save()
 
     def remove(self, a: str, b: str) -> bool:
+        """Forget `a`'s policy for `b` (they fall back to "ask") and any legacy friendship edge between them.
+        `b`'s own policy for `a` is b's business and stays."""
         with self.store.lock:
-            gone = self.store.data["edges"].pop(_key(a, b), None) is not None
-            if gone:
+            had_policy = self.store.data["policies"].get(a, {}).pop(b, None) is not None
+            if not self.store.data["policies"].get(a, True):
+                self.store.data["policies"].pop(a, None)
+            had_edge = self.store.data["edges"].pop(_key(a, b), None) is not None
+            if had_policy or had_edge:
                 self.store.save()
-            return gone
+            return had_policy or had_edge
