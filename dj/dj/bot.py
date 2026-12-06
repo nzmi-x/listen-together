@@ -16,7 +16,7 @@ from .config import Config
 from .control import BotController
 from .follower import DEFAULT_VOLUME, Follower
 from .pipe import FFmpegPipe
-from .session import RoomSession, make_resolver, new_client_id, ws_url
+from .session import LobbyLink, RoomSession, lobby_url, make_resolver, new_client_id, ws_url
 
 log = logging.getLogger(f"{LOG_TAG}.bot")
 CODE_RE = re.compile(r"^[A-Za-z0-9]{4,12}$")
@@ -55,7 +55,10 @@ class MusicGroup(app_commands.Group):
             return await i.response.send_message(f"I need View Channel, Connect and Speak in {channel.mention}.", ephemeral=True)
         await i.response.defer(ephemeral=True)
         try:
-            await self.bot.follow(i.guild, channel, room)
+            ok = await self.bot.controller.start(room, channel)
+            await self.bot.controller.report()
+            if not ok:
+                return await i.followup.send("Couldn't join. Check the journal.", ephemeral=True)
         except Exception:
             log.exception("join failed room=%s", room)
             return await i.followup.send("Couldn't join. Check the journal.", ephemeral=True)
@@ -65,7 +68,8 @@ class MusicGroup(app_commands.Group):
     async def leave(self, i: discord.Interaction):
         if (err := self._guard(i)):
             return await i.response.send_message(err, ephemeral=True)
-        was = await self.bot.unfollow()
+        was = await self.bot.controller.stop()
+        await self.bot.controller.report()
         await i.response.send_message("Left." if was else "Not in a room.", ephemeral=True)
 
     @app_commands.command(name="now", description="What's playing in the room")
@@ -80,7 +84,8 @@ class MusicGroup(app_commands.Group):
     async def volume(self, i: discord.Interaction, percent: app_commands.Range[int, 0, 100]):
         if (err := self._guard(i)):
             return await i.response.send_message(err, ephemeral=True)
-        await self.bot.set_volume(percent)
+        self.bot.controller.set_volume(percent)
+        await self.bot.controller.report()
         log.info("volume set to %d%%", percent)
         await i.response.send_message(f"Volume {percent}%.", ephemeral=True)
 
@@ -122,7 +127,7 @@ class DiscordVoice:
 
     async def join(self, channel=None) -> bool:
         g = self._guild()
-        if g is None or self.bot.follower is None:
+        if g is None:
             return False
         vc = g.voice_client
         if isinstance(channel, str):
@@ -139,7 +144,7 @@ class DiscordVoice:
             await vc.move_to(channel)
         if vc.is_playing():
             vc.stop()
-        vc.play(RoomAudio(self.bot.follower), after=lambda e: log.warning("voice player stopped: %s", e) if e else None)
+        vc.play(RoomAudio(self.bot), after=lambda e: log.warning("voice player stopped: %s", e) if e else None)
         log.info("in voice channel=%s", channel.id)
         return True
 
@@ -155,11 +160,15 @@ class DJBot(discord.Client):
         self.cfg = cfg
         self.tree = app_commands.CommandTree(self)
         self.http_client = httpx.AsyncClient(timeout=15, follow_redirects=True)
-        self.session: RoomSession | None = None
+        self.session: RoomSession | None = None   # the in-room socket of the room being followed
         self.follower: Follower | None = None
-        self.controller: BotController | None = None
-        self.volume = DEFAULT_VOLUME
-        self.muted = False
+        self.lobby: LobbyLink | None = None       # the process-wide command socket (needs BOT_KEY)
+        self.controller = BotController(DiscordVoice(self), self._to_lobby, self.attach_room, self.detach_room,
+                                        volume=DEFAULT_VOLUME)
+
+    async def _to_lobby(self, msg: dict) -> None:
+        if self.lobby is not None:
+            await self.lobby.send(msg)
 
     async def setup_hook(self) -> None:
         guild = discord.Object(id=self.cfg.guild_id)
@@ -168,47 +177,34 @@ class DJBot(discord.Client):
 
     async def on_ready(self) -> None:
         log.info("ready as %s in guild %s", self.user, self.cfg.guild_id)
+        if self.cfg.bot_key and self.lobby is None:  # on_ready can fire again after a reconnect: start once
+            url = lobby_url(self.cfg.session_base, self.cfg.bot_key, new_client_id())
+            self.lobby = LobbyLink(url, websockets.connect, self.controller.handle, self.controller.on_open)
+            self.lobby.start()
+            log.info("lobby socket starting")
 
-    async def set_volume(self, percent: int) -> None:
-        self.volume = percent
-        if self.controller:
-            self.controller.set_volume(percent)
-            await self.controller.report()
-
-    async def attach(self, code: str) -> None:
-        """Open the room socket (as the bot renderer when BOT_KEY is set) without starting to play."""
-        await self.unfollow(disconnect=False)
+    async def attach_room(self, code: str) -> Follower:
+        """Open the in-room session (as the room's renderer when BOT_KEY is set) so the follower gets the timeline."""
+        await self.detach_room()
         follower = Follower(make_resolver(self.cfg.origin_base, self.http_client),
                             lambda args, start: FFmpegPipe(args, start),
-                            lambda: time.time_ns() // 1_000_000, volume=self.volume)
-        follower.room_code, follower.muted, follower.active = code, self.muted, False
+                            lambda: time.time_ns() // 1_000_000, volume=self.controller.volume)
+        follower.room_code, follower.muted, follower.active = code, self.controller.muted, False
         url = ws_url(self.cfg.session_base, code, new_client_id(), bot_key=self.cfg.bot_key)
         self.follower = follower
-        self.session = RoomSession(url, follower, websockets.connect, on_gone=self.unfollow)
-        self.controller = BotController(follower, DiscordVoice(self), self.session.send)
-        self.session.controller = self.controller
+        self.session = RoomSession(url, follower, websockets.connect, on_gone=self.controller.room_gone)
         self.session.start()
         log.info("attached to room=%s renderer=%s", code, bool(self.cfg.bot_key))
+        return follower
 
-    async def follow(self, guild: discord.Guild, channel, code: str) -> None:
-        """/music join: attach to the room (if not already) and start following in `channel`."""
-        if self.session is None or self.follower is None or self.follower.room_code != code:
-            await self.attach(code)
-        if not await self.controller.start(channel):
-            raise RuntimeError("could not join voice")
-        await self.controller.report()
-        log.info("following room=%s channel=%s", code, channel.id)
-
-    async def unfollow(self, disconnect: bool = True) -> bool:
-        s, self.session, self.follower, self.controller = self.session, None, None, None
+    async def detach_room(self) -> None:
+        s, self.session, self.follower = self.session, None, None
         if s is not None:
             await s.stop()
-        for g in self.guilds:
-            if disconnect and g.voice_client is not None:
-                await g.voice_client.disconnect()
-        return s is not None
 
     async def close(self) -> None:
-        await self.unfollow()
+        await self.controller.stop()
+        if self.lobby is not None:
+            await self.lobby.stop()
         await self.http_client.aclose()
         await super().close()

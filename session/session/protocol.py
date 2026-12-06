@@ -125,6 +125,7 @@ class BotState(_M):
     muted: bool
     channelId: str | None = Field(default=None, max_length=32)      # voice channel the bot is in (null: not connected)
     channelName: str | None = Field(default=None, max_length=128)
+    room: str | None = Field(default=None, max_length=16)           # room the bot follows (lobby bot); null: none
 
 
 class BotChannel(_M):
@@ -145,6 +146,7 @@ class BotError(_M):
     type: Literal["error"]
     code: str = Field(max_length=64)
     message: str = Field(max_length=256)
+    room: str | None = Field(default=None, max_length=16)  # the room whose host issued the command (lobby bot)
 
 
 class BotMuteMusic(_M):
@@ -196,6 +198,8 @@ class BotInfo(_M):
     channelId: str | None = None
     channelName: str | None = None
     channels: list[BotChannel] = Field(default_factory=list)  # what the bot last reported; [] when none
+    room: str | None = None    # room code the bot is following (may be another room than this one)
+    reason: str | None = None  # "elsewhere": the bot is following the room named in `room`, not this one
 
 
 class State(_M):

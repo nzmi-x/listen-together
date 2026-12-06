@@ -11,16 +11,26 @@ SILENCE = bytes(FRAME_BYTES)
 
 
 class RoomAudio(discord.AudioSource):
-    def __init__(self, follower: Follower):
-        self.follower = follower
+    """`source` is a Follower, or anything with a `.follower` that may change (or be None) while the voice client
+    keeps playing, as when the bot switches rooms: silence whenever there is no follower."""
+
+    def __init__(self, source):
+        self.source = source
+
+    @property
+    def follower(self) -> Follower | None:
+        return getattr(self.source, "follower", self.source)
 
     def read(self) -> bytes:
-        pipe = self.follower.pipe
+        f = self.follower
+        if f is None:
+            return SILENCE
+        pipe = f.pipe
         # Silent (and nothing consumed) until the follower has skipped the buffer up to the room position.
         frame = pipe.read_frame() if pipe is not None and pipe.aligned else None
         if frame is None:
             return SILENCE  # keep the voice player alive between tracks / while paused / while buffering
-        return apply_gain(frame, self.follower.gain)
+        return apply_gain(frame, f.gain)
 
     def is_opus(self) -> bool:
         return False

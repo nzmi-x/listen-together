@@ -21,7 +21,7 @@ from .friends import FriendError, Friends
 from .identity import Identity
 from .knock import Knocks
 from .presence import Presence
-from .room import Room
+from .room import CHANNELS_REQUEST, Room, bot_view
 from .store import JsonStore
 
 log = logging.getLogger("session")
@@ -50,6 +50,8 @@ class Registry:
         self.rooms: dict[str, Room] = {}
         self.conns: dict[str, dict[str, WebSocket]] = {}  # code -> member id -> socket
         self.bots: dict[str, WebSocket] = {}  # code -> the room's bot renderer socket (not a member)
+        self.lobby: WebSocket | None = None  # the bot's room-less socket: takes commands for any room
+        self.bot_global: dict | None = None  # the lobby bot's own state; None until one ever attached
         self.empty_since: dict[str, int] = {}
         self.member_user: dict[tuple[str, str], str] = {}  # (room code, member id) -> userId
 
@@ -79,7 +81,7 @@ class Registry:
             code = "".join(secrets.choice(ALPHABET) for _ in range(CODE_LEN))
             if code not in self.rooms:
                 break
-        self.rooms[code] = Room(code=code)
+        self.rooms[code] = Room(code=code, bot=bot_view(code, self.bot_global), bot_lobby=self.lobby is not None)
         self.conns[code] = {}
         self.empty_since[code] = self.clock()
         return self.rooms[code]
@@ -109,7 +111,7 @@ async def _send(ws: WebSocket, msg: dict) -> None:
 
 async def _dispatch(reg: Registry, room: Room, sender: str, events: list) -> None:
     """Targets: sender | others (every member but the sender, plus the bot) | members (humans only) |
-    bot (the renderer only) | all (every member and the bot)."""
+    bot (the lobby bot if connected, else the room's renderer; only commands) | all (every member and the room's bot)."""
     conns = reg.conns[room.code]
     for target, msg in events:
         bot = reg.bots.get(room.code)
@@ -129,7 +131,10 @@ async def _dispatch(reg: Registry, room: Room, sender: str, events: list) -> Non
             if i in conns:
                 out = {**msg, "you": i} if msg.get("type") == "state" else msg
                 await _send(conns[i], out)
-        if to_bot and bot is not None:
+        if target == "bot" and reg.lobby is not None:
+            # commands go to the lobby bot, which serves every room, so say which room asked
+            await _send(reg.lobby, {**msg, "room": room.code} if msg.get("type") in ("bot.start", "bot.stop") else msg)
+        elif to_bot and bot is not None:
             await _send(bot, msg)
 
 
@@ -457,6 +462,75 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
                 if not r.members:
                     reg.empty_since[r.code] = clock()
 
+    async def push_bot() -> None:
+        """The lobby bot changed: recompute what every room shows and tell the members of rooms where it changed."""
+        for r in list(reg.rooms.values()):
+            events = r.set_bot_view(bot_view(r.code, reg.bot_global), reg.lobby is not None, clock())
+            if events and r.code in reg.conns:
+                await _dispatch(reg, r, "", events)
+
+    async def _lobby_bot(ws: WebSocket) -> None:
+        """`renderer=bot&key=…` with no room: the bot's process-wide socket. Commands for any room arrive here;
+        its `bot.state` names the room it follows and is shown in that room's snapshot (others see "elsewhere")."""
+        if (old := reg.lobby) is not None:  # one per process: the newer socket wins
+            reg.lobby = ws
+            try:
+                await old.close(code=4000, reason="replaced by newer connection")
+            except Exception:
+                pass
+        else:
+            reg.lobby = ws
+        g = reg.bot_global or {"volume": 80, "muted": False, "channels": []}
+        reg.bot_global = {**g, "attached": True, "connected": False, "following": False, "channelId": None,
+                          "channelName": None, "room": None}  # a fresh socket reports before we believe anything
+        log.info("lobby bot attached")
+        await push_bot()
+        await _send(ws, dict(CHANNELS_REQUEST))
+        try:
+            while True:
+                raw = await ws.receive_text()
+                try:
+                    msg = json.loads(raw) if len(raw) <= MAX_FRAME_BYTES else None
+                    assert isinstance(msg, dict)
+                except (ValueError, AssertionError):
+                    await _send(ws, p.Error(code="bad_message", message="expected a JSON object").model_dump())
+                    continue
+                kind = msg.get("type")
+                if kind == "ping" and isinstance(msg.get("t0"), (int, float)):
+                    await _send(ws, p.Pong(t0=msg["t0"], serverTime=clock()).model_dump())
+                elif kind in ("bot.state", "bot.channels", "error"):
+                    try:
+                        m = p.renderer_message.validate_python(msg)
+                    except ValidationError as e:
+                        await _send(ws, p.Error(code="bad_message", message=e.errors()[0]["msg"]).model_dump())
+                        continue
+                    if reg.lobby is not ws:
+                        continue  # replaced while this frame was in flight
+                    if isinstance(m, p.BotState):
+                        reg.bot_global.update(
+                            connected=m.connected, following=m.following, volume=m.volume, muted=m.muted,
+                            channelId=m.channelId, channelName=m.channelName,
+                            room=m.room.upper() if m.room else None)
+                        await push_bot()
+                    elif isinstance(m, p.BotChannels):
+                        reg.bot_global["channels"] = [c.model_dump() for c in m.channels]
+                        await push_bot()
+                    else:  # the bot refused a command: tell the host of the room that issued it
+                        target = reg.get(m.room) if m.room else None
+                        if target is not None and target.code in reg.conns:
+                            await _dispatch(reg, target, "", [("host", p.Error(code=m.code, message=m.message).model_dump())])
+                else:
+                    await _send(ws, p.Error(code="unsupported",
+                                            message="the lobby socket accepts ping, bot.state, bot.channels and error").model_dump())
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if reg.lobby is ws:  # a replaced socket must not evict its successor
+                reg.lobby = None
+                reg.bot_global["attached"] = False
+                log.info("lobby bot detached")
+                await asyncio.shield(push_bot())
+
     async def _renderer(ws: WebSocket, room: str | None, role: str, key: str | None) -> None:
         """`renderer=bot&key=<LISTEN_BOT_KEY>`: the room's audio renderer. Not a member (can't be host, doesn't keep
         the room alive); receives every room event, answers ping/hello, reports `bot.state`."""
@@ -467,6 +541,9 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             why = "renderer mode disabled" if not bot_key else ("no renderer key" if not key else "bad renderer key")
             await _reject(ws, 4403, "bad renderer key", room=_tag(room), key_present=bool(key),
                           why=repr(why))  # the client sees the same close when the mode is disabled
+            return
+        if room is None:
+            await _lobby_bot(ws)
             return
         r = reg.get(room) if room and room != "new" else None
         if r is None:
@@ -480,7 +557,8 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
                 pass
         else:
             reg.bots[r.code] = ws
-        await _dispatch(reg, r, "", r.bot_attach(True, clock()))
+        if reg.lobby is None:  # with a lobby bot, this socket only listens: the lobby socket owns the state
+            await _dispatch(reg, r, "", r.bot_attach(True, clock()))
         try:
             while True:
                 raw = await ws.receive_text()
@@ -501,6 +579,8 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
                     except ValidationError as e:
                         await _send(ws, p.Error(code="bad_message", message=e.errors()[0]["msg"]).model_dump())
                         continue
+                    if reg.lobby is not None and not isinstance(m, p.BotError):
+                        continue  # the lobby bot's state wins over a per-room report
                     if isinstance(m, p.BotState):
                         events = r.bot_report(m, clock())
                     elif isinstance(m, p.BotChannels):
@@ -517,7 +597,8 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             if reg.bots.get(r.code) is ws:  # a replaced socket must not evict its successor
                 del reg.bots[r.code]
                 # shielded: a cancelled handler must not drop the "bot left" broadcast half-way through the members
-                await asyncio.shield(_dispatch(reg, r, "", r.bot_attach(False, clock())))
+                if reg.lobby is None:
+                    await asyncio.shield(_dispatch(reg, r, "", r.bot_attach(False, clock())))
 
     async def _lobby(ws: WebSocket, uid: str, sid: int) -> None:
         lobby.setdefault(uid, {})[sid] = ws

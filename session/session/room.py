@@ -24,7 +24,27 @@ ADVANCE_EARLY_MS = 250  # hand over this long before the end so renderers never 
 Event = tuple[str, dict]
 CHANNELS_REQUEST = {"type": "bot.channels.request"}
 BOT_IDLE = {"connected": False, "following": False, "volume": 80, "muted": False, "channelId": None,
-            "channelName": None, "channels": []}
+            "channelName": None, "channels": [], "room": None, "reason": None}
+
+
+def bot_view(code: str, g: dict | None) -> dict | None:
+    """What room `code` should show for the process-wide (lobby) bot state `g`, or None if no bot ever attached.
+
+    The bot follows one room at a time. That room sees the real state; every other room sees it idle, with
+    reason "elsewhere" and the code of the room the bot is in, so the app can say "bot is in room ABC123"."""
+    if g is None:
+        return None
+    base = {"volume": g["volume"], "muted": g["muted"]}
+    off = {"connected": False, "following": False, "channelId": None, "channelName": None}
+    if not g.get("attached"):
+        return {**base, **off, "channels": [], "room": None, "reason": None}
+    if g.get("room") == code:
+        return {**base, "connected": g["connected"], "following": g["following"], "channelId": g["channelId"],
+                "channelName": g["channelName"], "channels": g["channels"], "room": code, "reason": None}
+    if g.get("room"):
+        return {**base, **off, "channels": g["channels"], "room": g["room"], "reason": "elsewhere"}
+    return {**base, "connected": g["connected"], "following": False, "channelId": g["channelId"],
+            "channelName": g["channelName"], "channels": g["channels"], "room": None, "reason": None}
 
 
 @dataclass
@@ -46,7 +66,8 @@ class Room:
     members: list[Member] = field(default_factory=list)  # join order: earliest first
     bot: dict | None = None  # {connected (in voice), following, volume, muted}; None until a renderer first attaches
     fresh: set[str] = field(default_factory=set)  # members sent their join snapshot whose first hello is still due
-    bot_attached: bool = False  # a bot renderer socket is connected right now (gates bot.* commands)
+    bot_attached: bool = False  # a bot renderer socket is connected to this room right now
+    bot_lobby: bool = False  # the process-wide lobby bot is connected: it can be commanded from any room
 
     # ---- reads -------------------------------------------------------------
     def current_track(self) -> p.TrackRef | None:
@@ -116,8 +137,10 @@ class Room:
         if sender != self.host_id:
             return [self._err("not_host", "only the host can control playback and the queue")]
         if t in p.BOT_COMMANDS:
-            if not self.bot_attached:
-                return [self._err("no_bot", "no bot is connected to this room")]
+            if not (self.bot_attached or self.bot_lobby):
+                return [self._err("no_bot", "no bot is connected")]
+            if t in ("bot.stop", "bot.volume", "bot.mute") and self.bot and self.bot.get("reason") == "elsewhere":
+                return [self._err("bot_elsewhere", f"the bot is in room {self.bot['room']}; start it here first")]
             # state changes only when the bot answers (bot.state / bot.channels); bot.refresh is a channel-list request
             return [("bot", CHANNELS_REQUEST if t == "bot.refresh" else m.model_dump(exclude_unset=True))]
 
@@ -168,15 +191,21 @@ class Room:
             self.bot = prev
             return [("members", self.snapshot(now_ms)), ("bot", dict(CHANNELS_REQUEST))]
         self.bot = {**prev, "connected": False, "following": False, "channelId": None, "channelName": None,
-                    "channels": []}
+                    "channels": [], "room": None}
         return [("members", self.snapshot(now_ms))]
 
     def bot_report(self, msg: p.BotState, now_ms: int) -> list[Event]:
         """The bot said what it is doing; store it (the channel list is kept) and tell every member."""
         self.bot = {**(self.bot or BOT_IDLE), "connected": msg.connected, "following": msg.following,
                     "volume": msg.volume, "muted": msg.muted, "channelId": msg.channelId,
-                    "channelName": msg.channelName}
+                    "channelName": msg.channelName, "room": self.code if msg.following else None, "reason": None}
         return [("members", self.snapshot(now_ms))]
+
+    def set_bot_view(self, view: dict | None, lobby: bool, now_ms: int) -> list[Event]:
+        """Apply the lobby bot's state as seen from this room; a state broadcast only if something changed."""
+        changed = view != self.bot or lobby != self.bot_lobby
+        self.bot, self.bot_lobby = view, lobby
+        return [("members", self.snapshot(now_ms))] if changed else []
 
     def bot_channels(self, msg: p.BotChannels, now_ms: int) -> list[Event]:
         """Replace the stored channel list with the one the bot just reported."""

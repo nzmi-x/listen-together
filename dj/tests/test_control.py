@@ -43,22 +43,54 @@ class FakeVoice:
 
 
 class Env:
+    """A controller wired to fakes: one Rig (follower + fake ffmpeg) per room session it opens."""
+
     def __init__(self, **voice_kw):
-        self.rig = Rig()
-        self.rig.f.active = False               # the bot attaches idle: it follows the room only after bot.start
+        self.rigs: list[Rig] = []
+        self.attached: list[str] = []
+        self.detached = 0
         self.voice = FakeVoice(**voice_kw)
         self.sent: list[dict] = []
-        self.ctl = BotController(self.rig.f, self.voice, self._send)
+        self.ctl = BotController(self.voice, self._send, self._attach, self._detach)
+
+    async def _attach(self, room):
+        rig = Rig()
+        rig.f.room_code, rig.f.active = room, False       # a session starts idle; the controller activates it
+        self.rigs.append(rig)
+        self.attached.append(room)
+        return rig.f
+
+    async def _detach(self):
+        self.detached += 1
 
     async def _send(self, m):
         self.sent.append(m)
 
     @property
+    def rig(self) -> Rig:
+        return self.rigs[-1]
+
+    @property
     def last(self):
         return self.sent[-1]
 
-    async def room_plays(self):
-        await self.rig.f.on_message(self.rig.state(queue=[T1], playing=True, pos=10_000))
+    async def room_plays(self, rig=None, pos=10_000):
+        rig = rig or self.rig
+        await rig.f.on_message(rig.state(queue=[T1], playing=True, pos=pos))
+
+
+def idle(**kw):
+    return {"type": "bot.state", "connected": False, "following": False, "volume": 80, "muted": False,
+            "channelId": None, "channelName": None, "room": None, **kw}
+
+
+def on(room, cid="999", cname="Configured", **kw):
+    return {"type": "bot.state", "connected": True, "following": True, "volume": 80, "muted": False,
+            "channelId": cid, "channelName": cname, "room": room, **kw}
+
+
+ROOM = "BCDFGH"
+START = {"type": "bot.start", "room": ROOM}
 
 
 # ---- volume / mute -> PCM gain ---------------------------------------------------------------------------------
@@ -66,8 +98,9 @@ class Env:
 async def test_volume_percent_maps_linearly_to_pcm_gain(pct, gain):
     e = Env()
     await e.ctl.handle({"type": "bot.volume", "percent": pct})
-    assert e.rig.f.gain == pytest.approx(gain)
-    assert e.last == {"type": "bot.state", "connected": False, "following": False, "volume": pct, "muted": False, "channelId": None, "channelName": None}
+    assert e.last == idle(volume=pct)
+    await e.ctl.handle(START)
+    assert e.rig.f.gain == pytest.approx(gain)                       # applied to the session opened afterwards too
     out = apply_gain(FRAME, e.rig.f.gain)
     assert out[:2] == (FRAME[:2] if pct == 100 else int(round(16384 * gain)).to_bytes(2, "little", signed=True)
                        if gain else bytes(2))
@@ -77,19 +110,19 @@ async def test_volume_percent_maps_linearly_to_pcm_gain(pct, gain):
 async def test_bad_volume_is_ignored_but_state_is_still_reported(bad):
     e = Env()
     await e.ctl.handle({"type": "bot.volume", "percent": bad})
-    assert e.rig.f.volume == 80 and len(e.sent) == 1 and e.last["volume"] == 80
+    assert e.ctl.volume == 80 and len(e.sent) == 1 and e.last["volume"] == 80
 
 
 async def test_mute_is_gain_zero_and_keeps_volume_and_position():
     e = Env()
-    await e.ctl.start()
+    await e.ctl.handle(START)
     await e.room_plays()
     spawns, pipe = len(e.rig.spawned), e.rig.f.pipe
     pipe.position_ms = 12_340
     await e.ctl.handle({"type": "bot.volume", "percent": 60})
     await e.ctl.handle({"type": "bot.mute", "muted": True})
     assert e.rig.f.gain == 0.0 and apply_gain(FRAME, e.rig.f.gain) == bytes(len(FRAME))
-    assert e.last == {"type": "bot.state", "connected": True, "following": True, "volume": 60, "muted": True, "channelId": "999", "channelName": "Configured"}
+    assert e.last == on(ROOM, volume=60, muted=True)
     assert len(e.rig.spawned) == spawns and e.rig.f.pipe is pipe and not pipe.stopped      # nothing restarted
     assert pipe.position_ms == 12_340                                                       # position kept
     await e.ctl.handle({"type": "bot.mute", "muted": False})
@@ -99,69 +132,105 @@ async def test_mute_is_gain_zero_and_keeps_volume_and_position():
 async def test_bad_mute_is_ignored_but_state_is_reported():
     e = Env()
     await e.ctl.handle({"type": "bot.mute", "muted": "yes"})
-    assert e.rig.f.muted is False and len(e.sent) == 1
+    assert e.ctl.muted is False and len(e.sent) == 1
 
 
 # ---- start / stop -----------------------------------------------------------------------------------------------
-async def test_idle_bot_follows_the_room_state_but_makes_no_audio():
+async def test_start_joins_voice_opens_the_room_session_and_follows_it_from_the_room_position():
     e = Env()
-    await e.room_plays()
-    assert e.rig.spawned == [] and e.rig.resolves == []
-    assert e.rig.f.playing and e.rig.f.current == T1                 # still tracking the room
+    await e.ctl.handle(START)
+    assert e.voice.joins == [None] and e.voice.connected and e.ctl.following and e.attached == [ROOM]
+    assert e.last == on(ROOM)
+    assert e.rig.spawned == []                                        # nothing playing yet
+    await e.room_plays(pos=10_000)                                    # the session's state arrives
+    assert len(e.rig.spawned) == 1 and e.rig.ss == ["10"]
 
 
-async def test_start_joins_voice_follows_from_the_room_position_and_reports():
+async def test_start_reports_the_room_the_command_named_and_it_is_case_insensitive():
     e = Env()
-    await e.room_plays()
-    e.rig.clock.t += 3_000
-    await e.ctl.handle({"type": "bot.start"})
-    assert e.voice.joins == [None] and e.voice.connected and e.ctl.following
-    assert e.last == {"type": "bot.state", "connected": True, "following": True, "volume": 80, "muted": False, "channelId": "999", "channelName": "Configured"}
-    assert len(e.rig.spawned) == 1 and e.rig.ss == ["13"]            # resumed at the room position (10 s + 3 s)
+    await e.ctl.handle({"type": "bot.start", "room": "bcdfgh"})
+    assert e.attached == [ROOM] and e.last["room"] == ROOM
 
 
-async def test_stop_leaves_voice_stops_audio_keeps_tracking_and_can_start_again():
+async def test_stop_leaves_voice_closes_the_session_and_reports_no_room():
     e = Env()
-    await e.ctl.handle({"type": "bot.start"})
+    await e.ctl.handle(START)
     await e.room_plays()
-    pipe = e.rig.f.pipe
+    pipe, f = e.rig.f.pipe, e.rig.f
     await e.ctl.handle({"type": "bot.stop"})
     assert e.voice.leaves == 1 and not e.voice.connected and not e.ctl.following
-    assert pipe.stopped and e.rig.f.pipe is None
-    assert e.last == {"type": "bot.state", "connected": False, "following": False, "volume": 80, "muted": False, "channelId": None, "channelName": None}
-    n = len(e.rig.spawned)
-    await e.rig.f.on_message(e.rig.track_msg({**T1, "key": "qobuz:2"}, 1))     # room moves on while stopped
-    await e.rig.f.tick()
-    assert len(e.rig.spawned) == n                                              # no audio, no ffmpeg
-    await e.ctl.handle({"type": "bot.start"})
-    assert e.ctl.following and len(e.rig.spawned) == n + 1 and e.rig.resolves[-1] == "qobuz:2"
+    assert e.detached == 1 and pipe.stopped and f.pipe is None and f.active is False
+    assert e.last == idle() and e.ctl.room is None and e.ctl.follower is None
+    await e.ctl.handle(START)                                         # starting again opens a fresh session
+    assert e.attached == [ROOM, ROOM] and len(e.rigs) == 2 and e.last == on(ROOM)
+    await e.room_plays()
+    assert len(e.rig.spawned) == 1
 
 
-async def test_start_with_nowhere_to_go_reports_not_following():
+async def test_start_for_the_room_already_followed_reuses_its_session():
+    e = Env()
+    await e.ctl.handle(START)
+    await e.ctl.handle({"type": "bot.start", "room": ROOM, "channelId": "111"})
+    assert e.attached == [ROOM] and e.detached == 0 and e.voice.joins == [None, "111"]
+    assert e.last == on(ROOM, cid="111", cname="General")
+
+
+async def test_switching_rooms_closes_the_old_session_and_opens_the_new_one():
+    e = Env()
+    await e.ctl.handle({"type": "bot.start", "room": "AAAAAA", "channelId": "111"})
+    await e.room_plays()
+    first = e.rig
+    await e.ctl.handle({"type": "bot.start", "room": "BBBBBB", "channelId": "111"})      # same channel
+    assert e.attached == ["AAAAAA", "BBBBBB"] and e.detached == 1 and len(e.rigs) == 2
+    assert first.f.active is False and first.spawned[0].stopped          # the old room stopped feeding audio
+    assert e.rig is not first and e.rig.f.active and e.ctl.follower is e.rig.f and e.ctl.room == "BBBBBB"
+    assert e.voice.leaves == 0                                                            # never left voice
+    assert e.last == on("BBBBBB", cid="111", cname="General")
+    await e.ctl.handle({"type": "bot.start", "room": "CCCCCC", "channelId": "222"})        # forbidden channel: refused
+    assert e.ctl.room == "BBBBBB" and e.detached == 1 and e.sent[-2]["type"] == "error"    # old room untouched
+    assert e.last == on("BBBBBB", cid="111", cname="General")
+
+
+async def test_switching_to_a_different_channel_moves_voice_then_opens_the_new_room():
+    e = Env()
+    await e.ctl.handle({"type": "bot.start", "room": "AAAAAA", "channelId": "111"})
+    await e.ctl.handle({"type": "bot.start", "room": "BBBBBB"})                           # no channel: configured one
+    assert e.voice.joins == ["111", None] and e.last == on("BBBBBB")
+
+
+async def test_start_with_nowhere_to_go_reports_not_following_and_closes_nothing_open():
     e = Env(can_join=False)
+    await e.ctl.handle(START)
+    assert not e.ctl.following and e.attached == [] and e.ctl.room is None
+    assert [m["type"] for m in e.sent] == ["error", "bot.state"] and e.sent[0]["code"] == "no_channel"
+    assert e.sent[0]["room"] == ROOM and e.last == idle()
+
+
+async def test_start_without_a_room_and_none_current_is_an_error():
+    e = Env()
     await e.ctl.handle({"type": "bot.start"})
-    assert not e.ctl.following and e.last["following"] is False and e.last["connected"] is False
-    assert e.rig.f.active is False
+    assert e.sent[0]["code"] == "no_room" and e.voice.joins == [] and e.last == idle()
 
 
 async def test_commands_never_raise_and_state_is_sent_anyway():
     e = Env(join_error=RuntimeError("voice gateway exploded"))
-    await e.ctl.handle({"type": "bot.start"})
+    await e.ctl.handle(START)
     assert len(e.sent) == 1 and e.last["following"] is False
     await e.ctl.handle({"type": "bot.nope"})
     await e.ctl.handle({})
-    assert len(e.sent) == 3
+    await e.ctl.handle({"type": "bot.start", "room": 5})
+    assert [m["type"] for m in e.sent[1:]] == ["bot.state", "bot.state", "error", "bot.state"]
 
     async def broken(_m):
         raise ConnectionError("socket closed")
     e.ctl._send = broken
     await e.ctl.handle({"type": "bot.mute", "muted": True})                     # a dead socket is logged, not raised
-    assert e.rig.f.muted is True
+    assert e.ctl.muted is True
 
 
 async def test_stop_failure_still_reports():
     e = Env()
-    await e.ctl.handle({"type": "bot.start"})
+    await e.ctl.handle(START)
 
     async def boom():
         raise RuntimeError("disconnect failed")
@@ -170,28 +239,11 @@ async def test_stop_failure_still_reports():
     assert e.last["following"] is False and len(e.sent) == 2
 
 
-# ---- wiring -------------------------------------------------------------------------------------------------------
-async def test_pump_routes_bot_commands_to_the_controller_reports_on_open_and_keeps_the_room_flowing():
+async def test_room_gone_stops_and_reports():
     e = Env()
-    ws = FakeWS([{"type": "bot.volume", "percent": 25}, e.rig.state(queue=[T1], playing=False),
-                 {"type": "bot.mute", "muted": True}])
-    await pump(ws, e.rig.f, on_bot=e.ctl.handle, on_open=e.ctl.report)
-    assert ws.sent[0] == {"type": "hello", "name": "Naz Music"}
-    assert e.sent[0]["volume"] == 80                                           # reported once when the socket opened
-    assert e.rig.f.volume == 25 and e.rig.f.muted is True and e.rig.f.current == T1
-    assert [m["volume"] for m in e.sent] == [80, 25, 25] and e.sent[-1]["muted"] is True
-
-
-def test_ws_url_attaches_as_renderer_only_with_a_key_and_config_hides_it():
-    plain = ws_url("https://listen.tinymong.dev", "BCDFGH", "naz-music-1")
-    assert "renderer" not in plain and "key=" not in plain
-    u = ws_url("https://listen.tinymong.dev", "BCDFGH", "naz-music-1", bot_key="k e/y")
-    assert u.endswith("&renderer=bot&key=k+e%2Fy") and u.startswith("wss://listen.tinymong.dev/ws?room=BCDFGH")
-    env = {"DISCORD_TOKEN": "T" * 20, "GUILD_ID": "123456789012345678", "ORIGIN_BASE": "https://o.example/addon/x",
-           "BOT_KEY": "SUPERSECRETBOTKEY"}
-    c = load(env)
-    assert c.bot_key == "SUPERSECRETBOTKEY" and "SUPERSECRETBOTKEY" not in repr(c) + str(c)
-    assert load({k: v for k, v in env.items() if k != "BOT_KEY"}).bot_key is None
+    await e.ctl.handle(START)
+    await e.ctl.room_gone()
+    assert e.last == idle() and e.voice.leaves == 1 and e.detached == 1
 
 
 # ---- channels chosen in the app ------------------------------------------------------------------------------------
@@ -208,43 +260,97 @@ async def test_channel_list_is_reported_on_open_and_on_request_in_the_exact_wire
 
 async def test_start_with_a_listed_channel_joins_it_and_state_names_it():
     e = Env()
-    await e.ctl.handle({"type": "bot.start", "channelId": "111"})
+    await e.ctl.handle({**START, "channelId": "111"})
     assert e.voice.joins == ["111"] and e.ctl.following
-    assert e.last == {"type": "bot.state", "connected": True, "following": True, "volume": 80, "muted": False,
-                      "channelId": "111", "channelName": "General"}
+    assert e.last == on(ROOM, cid="111", cname="General")
 
 
 @pytest.mark.parametrize("cid,code", [("333", "bad_channel"), ("", "bad_channel"), ("222", "no_permission"),
                                       (42, "bad_channel")])
-async def test_start_with_an_unknown_or_forbidden_channel_errors_without_touching_voice(cid, code):
+async def test_start_with_an_unknown_or_forbidden_channel_errors_without_touching_voice_or_rooms(cid, code):
     e = Env()
-    await e.ctl.handle({"type": "bot.start", "channelId": cid})
-    assert e.voice.joins == [] and e.voice.leaves == 0 and not e.ctl.following and e.rig.f.active is False
+    await e.ctl.handle({**START, "channelId": cid})
+    assert e.voice.joins == [] and e.voice.leaves == 0 and not e.ctl.following and e.attached == []
     assert e.sent[0]["type"] == "error" and e.sent[0]["code"] == code and e.sent[0]["message"]
-    assert e.last == {"type": "bot.state", "connected": False, "following": False, "volume": 80, "muted": False,
-                      "channelId": None, "channelName": None}               # state unchanged
-
-
-async def test_a_bad_channel_while_already_playing_leaves_the_current_channel_alone():
-    e = Env()
-    await e.ctl.handle({"type": "bot.start", "channelId": "111"})
-    e.sent.clear()
-    await e.ctl.handle({"type": "bot.start", "channelId": "222"})
-    assert e.voice.joins == ["111"] and e.ctl.following and e.voice.leaves == 0
-    assert [m["type"] for m in e.sent] == ["error", "bot.state"]
-    assert e.last["channelId"] == "111" and e.last["following"] is True
+    assert e.sent[0]["room"] == ROOM
+    assert e.last == idle()                                                   # state unchanged
 
 
 async def test_start_without_a_channel_falls_back_to_the_configured_one():
     e = Env()
-    await e.ctl.handle({"type": "bot.start"})
+    await e.ctl.handle(START)
     assert e.voice.joins == [None] and e.last["channelName"] == "Configured"
 
 
-async def test_nowhere_to_join_sends_an_error_then_the_unchanged_state():
-    e = Env(can_join=False)
-    await e.ctl.handle({"type": "bot.start"})
-    assert [m["type"] for m in e.sent] == ["error", "bot.state"] and e.sent[0]["code"] == "no_channel"
+# ---- the lobby socket ---------------------------------------------------------------------------------------------------
+class FakeSocket:
+    def __init__(self, frames, close_code=None):
+        self.frames, self.sent, self.close_code = list(frames), [], close_code
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def send(self, raw):
+        self.sent.append(json.loads(raw))
+
+    def __aiter__(self):
+        return self._gen()
+
+    async def _gen(self):
+        for f in self.frames:
+            yield f if isinstance(f, str) else json.dumps(f)
+
+
+async def test_lobby_link_reconnects_reports_on_every_open_and_survives_bad_frames(monkeypatch):
+    import asyncio
+
+    import dj.session as sess
+    from dj.session import LobbyLink
+
+    sockets = [FakeSocket(["not json", "[1]", {"type": "bot.volume", "percent": 10}]),
+               ConnectionError("network down"),
+               FakeSocket([{"type": "bot.volume", "percent": 20}])]
+    opened, got = [], []
+
+    def connect(url):
+        s = sockets.pop(0) if sockets else None
+        if isinstance(s, Exception):
+            raise s
+        if s is None:
+            raise asyncio.CancelledError
+        return s
+
+    async def on_open():
+        opened.append(len(got))
+
+    async def handler(m):
+        got.append(m["percent"])
+
+    real_sleep = asyncio.sleep
+    waits = []
+
+    async def fast_sleep(t):
+        waits.append(t)
+        await real_sleep(0)
+    monkeypatch.setattr(sess.asyncio, "sleep", fast_sleep)
+    link = LobbyLink("wss://x/ws?renderer=bot&key=k", connect, handler, on_open)
+    link.start()
+    await real_sleep(0.05)
+    await link.stop()
+    assert link.connects == 2 and opened == [0, 1]       # reported on both connections, after the drop too
+    assert got == [10, 20]                               # bad frames skipped, later frames still handled
+    assert 1.0 in waits                                  # backed off, then reconnected
+    with pytest.raises(ConnectionError):
+        await link.send({"type": "x"})                    # no socket while disconnected: the controller logs it
+
+
+def test_lobby_url_carries_the_key_and_no_room():
+    from dj.session import lobby_url
+    u = lobby_url("https://listen.tinymong.dev", "k e/y", "naz-music-1")
+    assert u.startswith("wss://listen.tinymong.dev/ws?renderer=bot&key=k+e%2Fy&") and "room=" not in u
 
 
 # ---- discord.py mapping with a fake guild (no Discord) ---------------------------------------------------------------
@@ -283,3 +389,27 @@ def test_describe_channels_maps_members_permissions_and_excludes_stage_from_join
         ("1", "General", 4, True), ("6", "Stage", 2, False), ("2", "No speak", 1, False), ("3", "Late", 0, True),
         ("4", "Hidden", 0, False), ("5", "No connect", 0, False)]
     assert all(isinstance(c["id"], str) and isinstance(c["joinable"], bool) for c in got)
+
+
+# ---- wiring ---------------------------------------------------------------------------------------------------------
+async def test_pump_still_routes_bot_messages_to_a_handler_and_room_events_to_the_follower():
+    rig = Rig()
+    got = []
+
+    async def on_bot(m):
+        got.append(m["type"])
+    ws = FakeWS([{"type": "bot.volume", "percent": 25}, rig.state(queue=[T1], playing=False)])
+    await pump(ws, rig.f, on_bot=on_bot)
+    assert got == ["bot.volume"] and rig.f.current == T1
+
+
+def test_ws_url_attaches_as_renderer_only_with_a_key_and_config_hides_it():
+    plain = ws_url("https://listen.tinymong.dev", "BCDFGH", "naz-music-1")
+    assert "renderer" not in plain and "key=" not in plain
+    u = ws_url("https://listen.tinymong.dev", "BCDFGH", "naz-music-1", bot_key="k e/y")
+    assert u.endswith("&renderer=bot&key=k+e%2Fy") and u.startswith("wss://listen.tinymong.dev/ws?room=BCDFGH")
+    env = {"DISCORD_TOKEN": "T" * 20, "GUILD_ID": "123456789012345678", "ORIGIN_BASE": "https://o.example/addon/x",
+           "BOT_KEY": "SUPERSECRETBOTKEY"}
+    c = load(env)
+    assert c.bot_key == "SUPERSECRETBOTKEY" and "SUPERSECRETBOTKEY" not in repr(c) + str(c)
+    assert load({k: v for k, v in env.items() if k != "BOT_KEY"}).bot_key is None

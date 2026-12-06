@@ -37,7 +37,7 @@ def closes_with(c, url):
 def bot(**kw):
     """The full `state.bot` object: defaults for everything the bot has not reported."""
     return {"connected": False, "following": False, "volume": 80, "muted": False, "channelId": None,
-            "channelName": None, "channels": [], **kw}
+            "channelName": None, "channels": [], "room": None, "reason": None, **kw}
 
 
 def _until_pong(ws):
@@ -103,6 +103,7 @@ def test_detach_keeps_volume_and_mute_but_clears_following():
     assert r.bot["connected"] is True
     r.bot_attach(False, 2)
     assert r.bot == bot(connected=False, following=False, volume=35, muted=True)
+    assert r.bot["room"] is None
 
 
 # ---- over websockets ----------------------------------------------------------------------------------------------------
@@ -134,7 +135,7 @@ def test_bot_state_reaches_every_member_inside_state_and_non_hosts_see_it(env):
             report(b, following=True, volume=55, muted=True)
             for ws in (h, g):
                 s = next_state(ws)
-                assert s["bot"] == bot(connected=True, following=True, volume=55, muted=True)
+                assert s["bot"] == bot(connected=True, following=True, volume=55, muted=True, room=code)
                 assert s["you"] in ("h", "g")
             late = fresh_state(g)                                       # a fresh hello sees it too
             assert late["bot"]["volume"] == 55

@@ -105,6 +105,15 @@ INFO [naz-music] naz-music.follower: first_frame_at=2710ms track=qobuz:8767428 s
 INFO [naz-music] naz-music.follower: tick track=qobuz:8767428 playing=True position=0ms target=18432ms drift=+12ms vol=80%
 ```
 
+## Controlled from the app (lobby socket)
+
+With `BOT_KEY` set, the bot keeps ONE room-less socket (`/ws?renderer=bot&key=…`) connected for as long as the service
+runs. The host of *any* room can command it through that socket: the server forwards
+`bot.start {room, channelId}` and `bot.stop {room}` (and `bot.volume`, `bot.mute`, `bot.channels.request` unchanged).
+`bot.start` joins the channel, then opens (or reuses) the in-room renderer session for that room so the bot receives its
+timeline; if the bot was following another room it closes that session first. `bot.state` now carries `room`; the
+server shows it in that room's snapshot and shows other rooms `reason: "elsewhere"` plus the code it is in.
+
 ## Controlled from the room (renderer mode)
 
 With `BOT_KEY` set, `/music join CODE` opens the room socket as `renderer=bot&key=…`. The room's **host** can then send

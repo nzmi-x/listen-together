@@ -26,6 +26,14 @@ def ws_url(session_base: str, code: str, client_id: str, name: str = CLIENT_NAME
     return f"{scheme}://{u.netloc}{u.path.rstrip('/')}/ws?" + urlencode(q)
 
 
+def lobby_url(session_base: str, bot_key: str, client_id: str, name: str = CLIENT_NAME) -> str:
+    """The bot's room-less renderer socket (carries the key: never log this URL)."""
+    u = urlsplit(session_base)
+    scheme = "wss" if u.scheme == "https" else "ws"
+    return f"{scheme}://{u.netloc}{u.path.rstrip('/')}/ws?" + urlencode(
+        {"renderer": "bot", "key": bot_key, "name": name, "client": client_id})
+
+
 def new_client_id() -> str:
     return CLIENT_PREFIX + secrets.token_hex(4)
 
@@ -144,3 +152,77 @@ class RoomSession:
 
 class _RoomGone(Exception):
     pass
+
+
+class LobbyLink:
+    """The one process-wide socket the room's host commands the bot through. Always connected while the service
+    runs (reconnects with backoff); it is not tied to following any room."""
+
+    def __init__(self, url: str, connect, handler, on_open=None):
+        self.url, self.connect, self.handler, self.on_open = url, connect, handler, on_open
+        self.ws = None
+        self.connects = 0
+        self._task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._run(), name="lobby-ws")
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+    async def send(self, msg: dict) -> None:
+        if self.ws is None:
+            raise ConnectionError("lobby socket is not connected")
+        await self.ws.send(json.dumps(msg))
+
+    async def _run(self) -> None:
+        delay = 1.0
+        while True:
+            wait = delay
+            try:
+                async with self.connect(self.url) as ws:
+                    self.ws = ws
+                    self.connects += 1
+                    log.info("lobby socket connected")
+                    delay = 1.0
+                    pinger = asyncio.create_task(self._ping(ws))
+                    try:
+                        if self.on_open is not None:
+                            await self.on_open()
+                        async for raw in ws:
+                            try:
+                                msg = json.loads(raw)
+                            except (TypeError, ValueError):
+                                continue
+                            if isinstance(msg, dict):
+                                try:
+                                    await self.handler(msg)
+                                except Exception:  # the controller already catches; belt and braces
+                                    log.exception("lobby message failed type=%s", msg.get("type"))
+                    finally:
+                        pinger.cancel()
+                        self.ws = None
+                code = getattr(ws, "close_code", None)
+                if code == 4403:
+                    wait = 60.0  # wrong BOT_KEY: no use hammering the server
+                    log.error("lobby socket refused (4403): check BOT_KEY against LISTEN_BOT_KEY")
+                else:
+                    log.warning("lobby socket closed (code=%s); reconnecting in %.0fs", code, delay)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                rc = getattr(getattr(e, "rcvd", None), "code", None)
+                if rc == 4403:
+                    wait = 60.0
+                    log.error("lobby socket refused (4403): check BOT_KEY against LISTEN_BOT_KEY")
+                else:
+                    log.warning("lobby socket error: %s; reconnecting in %.0fs", type(e).__name__, delay)
+            await asyncio.sleep(wait)
+            delay = min(delay * 2, 15.0)
+
+    async def _ping(self, ws) -> None:
+        while True:
+            await asyncio.sleep(PING_EVERY_S)
+            await ws.send(json.dumps({"type": "ping", "t0": 0}))
