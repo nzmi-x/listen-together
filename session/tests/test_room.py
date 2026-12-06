@@ -192,15 +192,15 @@ def test_snapshot_validates_against_protocol_model():
     assert p.State.model_validate(s).you == "a"
 
 
-def test_join_answers_the_joiner_and_tells_the_others_leave_goes_to_all_remaining():
+def test_join_is_one_state_event_for_everyone_and_leave_goes_to_all_remaining():
     r = Room(code="X")
     ev = r.apply({"type": "join", "name": "A"}, 0, "a")
-    assert [(t, m["type"]) for t, m in ev] == [("sender", "state"), ("others", "state")]
-    assert ev[0][1]["you"] == "a" and ev[0][1]["name"] == "A" and [m["id"] for m in ev[0][1]["members"]] == ["a"]
+    assert [(t, m["type"]) for t, m in ev] == [("all", "state")]       # one event: the dispatcher adds `you` per receiver
+    assert ev[0][1]["name"] == "A" and [m["id"] for m in ev[0][1]["members"]] == ["a"]
     ev = r.apply({"type": "join", "name": "B"}, 1, "b")
-    assert [t for t, _ in ev] == ["sender", "others"] and [m["name"] for m in ev[0][1]["members"]] == ["A", "B"]
-    ev = r.apply({"type": "join", "name": "B2"}, 2, "b")  # same-seat rejoin: the rejoiner gets its snapshot too
-    assert [t for t, _ in ev] == ["sender", "others"] and [m["name"] for m in ev[1][1]["members"]] == ["A", "B2"]
+    assert [t for t, _ in ev] == ["all"] and [m["name"] for m in ev[0][1]["members"]] == ["A", "B"]
+    ev = r.apply({"type": "join", "name": "B2"}, 2, "b")  # same-seat rejoin: still exactly one event
+    assert [t for t, _ in ev] == ["all"] and [m["name"] for m in ev[0][1]["members"]] == ["A", "B2"]
     ev = r.apply({"type": "leave"}, 3, "b")
     assert ev[0][0] == "all" and [m["name"] for m in ev[0][1]["members"]] == ["A"]  # the leaver is already gone
     assert r.snapshot(4)["hostName"] == "A"

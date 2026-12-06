@@ -18,7 +18,7 @@ class Clock:
 @pytest.fixture
 def env():
     clock = Clock()
-    app = create_app(clock)
+    app = create_app(clock, bot_key="s3cret-bot-key")
     with TestClient(app) as c:
         yield c, clock, app
 
@@ -334,3 +334,70 @@ def test_rename_via_hello_updates_host_name_for_everyone(env):
         assert s["type"] == "state" and s["hostName"] == "Naz" and s["name"] == "guest"  # label fixed at open
         assert names(b.receive_json())[0] == "Naz"  # others hear the rename once
         assert until_pong(a) == [] and until_pong(b) == []
+
+
+# ---- one state per join, per recipient -----------------------------------------------------------------------------
+def test_a_join_sends_exactly_one_state_to_the_joiner_and_one_to_each_existing_member(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=A&client=a") as a, \
+         c.websocket_connect(f"/ws?room={code}&name=B&client=b") as b:
+        until_pong(a), until_pong(b)                             # drain the earlier joins' states
+        with c.websocket_connect(f"/ws?room={code}&name=C&client=cc") as cc:
+            for ws, me in ((a, "a"), (b, "b")):
+                got = until_pong(ws)
+                states = [m for m in got if m["type"] == "state"]
+                assert [m["type"] for m in got] == ["state"] and states[0]["you"] == me
+                assert names(states[0]) == ["A", "B", "C"]
+            got = until_pong(cc)
+            assert [m["type"] for m in got] == ["state"] and got[0]["you"] == "cc" and names(got[0]) == ["A", "B", "C"]
+
+
+# ---- rejections are logged (and never log the credential) ---------------------------------------------------------------
+@pytest.fixture
+def logs(caplog):
+    import logging
+    log = logging.getLogger("session")
+    log.addHandler(caplog.handler)          # the service logger owns its handler and does not propagate
+    caplog.set_level(logging.INFO, logger="session")
+    yield caplog
+    log.removeHandler(caplog.handler)
+
+
+def rejects(logs):
+    return [r.getMessage() for r in logs.records if r.getMessage().startswith("reject ")]
+
+
+def test_bad_device_token_is_logged_with_room_user_token_presence_and_code_but_not_the_token(env, logs):
+    c, _, _ = env
+    code = new_room(c)
+    secret = "SUPER-SECRET-DEVICE-TOKEN"
+    with pytest.raises(Exception):
+        with c.websocket_connect(f"/ws?room={code}&name=x&user=u-123&token={secret}") as ws:
+            ws.receive_json()
+    with pytest.raises(Exception):
+        with c.websocket_connect(f"/ws?room={code}&name=x&user=u-123") as ws:
+            ws.receive_json()
+    bad, missing = rejects(logs)
+    assert "code=4401" in bad and f"room='{code}'" in bad and "user='u-123'" in bad and "token_present=True" in bad
+    assert "token_present=False" in missing and "no device token" in missing and "code=4401" in missing
+    assert secret not in logs.text
+
+
+def test_unknown_room_and_bad_renderer_key_are_logged_without_the_key(env, logs):
+    c, _, _ = env
+    code = new_room(c)
+    with pytest.raises(Exception):
+        with c.websocket_connect("/ws?room=BCDFGH&name=x") as ws:
+            ws.receive_json()
+    with pytest.raises(Exception):
+        with c.websocket_connect(f"/ws?room={code}&renderer=bot&key=WRONG-KEY-VALUE") as ws:
+            ws.receive_json()
+    with pytest.raises(Exception):
+        with c.websocket_connect("/ws?room=BCDFGH&renderer=bot&key=s3cret-bot-key") as ws:   # right key, no room
+            ws.receive_json()
+    room_msg, key_msg, norom_msg = rejects(logs)
+    assert "code=4404" in room_msg and "room='BCDFGH'" in room_msg
+    assert "code=4403" in key_msg and f"room='{code}'" in key_msg and "key_present=True" in key_msg
+    assert "code=4404" in norom_msg and "renderer=" in norom_msg
+    assert "WRONG-KEY-VALUE" not in logs.text and "s3cret-bot-key" not in logs.text

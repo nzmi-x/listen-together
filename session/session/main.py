@@ -89,6 +89,17 @@ class Registry:
         return self.rooms.get(code.upper())
 
 
+def _tag(v: str | None) -> str:
+    """A client-supplied value, safe and short for a log line."""
+    return repr((v or "")[:40])
+
+
+async def _reject(ws: WebSocket, code: int, reason: str, **ctx) -> None:
+    """Close a socket and say why. Context values are booleans or short tags: never a token or key."""
+    log.info("reject code=%s reason=%r %s", code, reason, " ".join(f"{k}={v}" for k, v in ctx.items()))
+    await ws.close(code=code, reason=reason)
+
+
 async def _send(ws: WebSocket, msg: dict) -> None:
     try:
         await ws.send_text(json.dumps(msg))
@@ -356,9 +367,12 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             return
         uid = None
         if user is not None:
-            uid = identity.authenticate(ws.headers.get("x-device-token") or token)
+            proof = ws.headers.get("x-device-token") or token
+            uid = identity.authenticate(proof)
             if uid is None or uid != user:
-                await ws.close(code=4401, reason="bad device token")
+                why = "no device token" if not proof else ("unknown device token" if uid is None else "token belongs to another user")
+                await _reject(ws, 4401, "bad device token", room=_tag(room), user=_tag(user),
+                              token_present=bool(proof), why=repr(why))
                 return
             identity.touch(uid)
             if name == "guest":
@@ -366,13 +380,13 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         sid = id(ws)
         if room is None:
             if uid is None:
-                await ws.close(code=4400, reason="room or user required")
+                await _reject(ws, 4400, "room or user required", user=_tag(user))
                 return
             await _lobby(ws, uid, sid)
             return
         r = reg.create() if room == "new" else reg.get(room)
         if r is None:
-            await ws.close(code=4404, reason="unknown room")
+            await _reject(ws, 4404, "unknown room", room=_tag(room), user=_tag(user), authed=bool(uid))
             return
         mid = (client or "")[:64] or uuid.uuid4().hex[:12]
         log.info("open room=%s mid=%s user=%s ua=%r", r.code, mid[:12], bool(uid),
@@ -392,7 +406,7 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         if events and events[0][1].get("type") == "error":  # room_full
             await _send(ws, events[0][1])
             conns.pop(mid, None)
-            await ws.close(code=4403)
+            await _reject(ws, 4403, "room is full", room=r.code, user=_tag(user))
             return
         if uid:
             reg.member_user[(r.code, mid)] = uid
@@ -447,14 +461,16 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         """`renderer=bot&key=<LISTEN_BOT_KEY>`: the room's audio renderer. Not a member (can't be host, doesn't keep
         the room alive); receives every room event, answers ping/hello, reports `bot.state`."""
         if role != "bot":
-            await ws.close(code=4400, reason="unknown renderer")
+            await _reject(ws, 4400, "unknown renderer", room=_tag(room), renderer=_tag(role))
             return
         if not bot_key or not hmac.compare_digest((key or "").encode(), bot_key.encode()):
-            await ws.close(code=4403, reason="bad renderer key")  # also when renderer mode is disabled
+            why = "renderer mode disabled" if not bot_key else ("no renderer key" if not key else "bad renderer key")
+            await _reject(ws, 4403, "bad renderer key", room=_tag(room), key_present=bool(key),
+                          why=repr(why))  # the client sees the same close when the mode is disabled
             return
         r = reg.get(room) if room and room != "new" else None
         if r is None:
-            await ws.close(code=4404, reason="unknown room")
+            await _reject(ws, 4404, "unknown room", room=_tag(room), renderer="bot")
             return
         if (old := reg.bots.get(r.code)) is not None:  # one renderer per room: the newer socket wins
             reg.bots[r.code] = ws

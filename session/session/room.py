@@ -216,10 +216,11 @@ class Room:
             self.host_id = sender
         if not self.name:
             self.name = name
-        # The joiner gets its snapshot right away (a client that never says hello must not hang), the others get
-        # theirs; the joiner's first `hello` is then a no-op, so everyone sees exactly one state per change.
+        # The joiner gets its snapshot right away (a client that never says hello must not hang) and so do the
+        # others; the joiner's first `hello` is then a no-op, so everyone sees exactly one state per change.
+        # One event, one state per recipient: the dispatcher sets `you` for each receiver.
         self.fresh.add(sender)
-        return [("sender", self.snapshot(now_ms, viewer=sender)), ("others", self.snapshot(now_ms))]
+        return [("all", self.snapshot(now_ms))]
 
     def _leave(self, sender: str, now_ms: int) -> list[Event]:
         if not self.has_member(sender):
