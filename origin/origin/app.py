@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import hmac
+import json
 import os
 from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from . import flac
 from .resolver import Resolver, Track
@@ -95,8 +96,8 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         tracks = await res().search(q)
         return JSONResponse({"tracks": [x.to_json() for x in tracks]}, headers={"Cache-Control": "public, max-age=60"})
 
-    @app.get("/addon/{t}/stream/{id:path}")
-    async def stream(t: str, id: str):
+    @app.api_route("/addon/{t}/stream/{id:path}", methods=["GET", "HEAD"])
+    async def stream(t: str, id: str, request: Request):
         auth(t)
         r = await resolve_or_404(id)
         v = await verdict(id, r)
@@ -105,9 +106,11 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
                                 headers={"Cache-Control": "no-store"})
         i = v.info
         quality = f"{i.bit_depth}-bit/{i.sample_rate / 1000:g}kHz"
-        return JSONResponse({"url": r.url, "format": "flac", "quality": quality, "sampleRate": i.sample_rate,
-                             "bitDepth": i.bit_depth, "headers": r.headers},
-                            headers={"Cache-Control": "private, max-age=30"})
+        body = json.dumps({"url": r.url, "format": "flac", "quality": quality, "sampleRate": i.sample_rate,
+                           "bitDepth": i.bit_depth, "headers": r.headers}, separators=(",", ":")).encode()
+        headers = {"Cache-Control": "private, max-age=30", "Content-Length": str(len(body))}
+        # HEAD: identical status/headers to GET, empty body.
+        return Response(b"" if request.method == "HEAD" else body, media_type="application/json", headers=headers)
 
     @app.get("/addon/{t}/prefetch/{id:path}", status_code=202)
     async def prefetch(t: str, id: str, tasks: BackgroundTasks):
@@ -119,7 +122,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         tasks.add_task(warm, id)
         return {"status": "queued"}
 
-    @app.get("/addon/{t}/audio/{id:path}")
+    @app.api_route("/addon/{t}/audio/{id:path}", methods=["GET", "HEAD"])
     async def audio(t: str, id: str, request: Request, tasks: BackgroundTasks):
         auth(t)
         if cache is not None and (hit := cache.get(id)) is not None:
@@ -141,11 +144,16 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         if up.status_code >= 400 and up.status_code != 416:
             await up.aclose()
             raise HTTPException(502, f"upstream {up.status_code}")
+        head = request.method == "HEAD"
         headers = {k: up.headers[k] for k in _FORWARD if k in up.headers}
         headers["Cache-Control"] = "private, max-age=60"
         # Only ever claim audio/flac for bytes verified as FLAC.
         ctype = _MIME.get(v.format, "application/octet-stream") if v.format in ("flac", "mp4") \
             else "application/octet-stream"
+        if head:  # same status/headers as GET (content-length, accept-ranges, ...), no body
+            await up.aclose()
+            headers["X-Cache"] = "miss"
+            return Response(status_code=up.status_code, headers=headers, media_type=ctype)
         if cache is not None and v.ok:
             tasks.add_task(warm, id)  # whole file lands in cache for the next request
         tasks.add_task(up.aclose)

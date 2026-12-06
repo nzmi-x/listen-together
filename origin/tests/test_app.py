@@ -95,3 +95,34 @@ def test_audio_relay_never_flac_for_mp4(env, aac_mp4):
         r = c.get("/addon/tok/audio/mono:mp4", headers=hdr)
         assert r.headers["content-type"] != "audio/flac"
         assert r.headers["content-type"] in ("audio/mp4", "application/octet-stream")
+
+
+def test_head_stream_matches_get(env):
+    c, _ = env
+    g = c.get("/addon/tok/stream/mono:hires")
+    h = c.head("/addon/tok/stream/mono:hires")
+    assert h.status_code == g.status_code == 200 and h.content == b""
+    assert h.headers["content-type"] == g.headers["content-type"]
+    assert int(h.headers["content-length"]) == len(g.content)
+    assert c.head("/addon/tok/stream/mono:mp4").status_code == 502
+    assert c.head("/addon/nope/stream/mono:hires").status_code == 404
+
+
+def test_head_audio_matches_get(env, cd_flac):
+    c, _ = env
+    g = c.get("/addon/tok/audio/mono:flac")
+    h = c.head("/addon/tok/audio/mono:flac")
+    assert h.status_code == 200 and h.content == b""
+    assert h.headers["content-type"] == "audio/flac" == g.headers["content-type"]
+    assert h.headers["accept-ranges"] == "bytes"
+    assert int(h.headers["content-length"]) == len(cd_flac)
+    hr = c.head("/addon/tok/audio/mono:flac", headers={"Range": "bytes=0-9"})
+    assert hr.status_code == 206 and hr.content == b""
+    assert hr.headers["content-range"] == f"bytes 0-9/{len(cd_flac)}"
+    assert int(hr.headers["content-length"]) == 10
+
+
+def test_head_audio_mp4_never_flac_and_token_enforced(env):
+    c, _ = env
+    assert c.head("/addon/tok/audio/mono:mp4").headers["content-type"] != "audio/flac"
+    assert c.head("/addon/nope/audio/mono:flac").status_code == 404

@@ -54,3 +54,12 @@ def test_non_flac_is_never_cached(tmp_path, aac_mp4):
     c.get("/addon/t/audio/mono:mp4")
     c.get("/addon/t/prefetch/mono:mp4")
     assert cache.get("mono:mp4") is None
+
+
+def test_head_audio_on_cache_hit(tmp_path, cd_flac):
+    app, cache = _app(tmp_path, {"/flac": cd_flac}, [])
+    c = TestClient(app)
+    c.get("/addon/t/audio/mono:flac")
+    h = c.head("/addon/t/audio/mono:flac")
+    assert h.status_code == 200 and h.content == b"" and h.headers["x-cache"] == "hit"
+    assert int(h.headers["content-length"]) == len(cd_flac) and h.headers["accept-ranges"] == "bytes"
