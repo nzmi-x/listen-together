@@ -190,6 +190,7 @@ class DJBot(discord.Client):
                             lambda args, start: FFmpegPipe(args, start),
                             lambda: time.time_ns() // 1_000_000, volume=self.controller.volume)
         follower.room_code, follower.muted, follower.active = code, self.controller.muted, False
+        follower.on_unplayable = lambda key: self.controller.unplayable(key, code)
         url = ws_url(self.cfg.session_base, code, new_client_id(), bot_key=self.cfg.bot_key)
         self.follower = follower
         self.session = RoomSession(url, follower, websockets.connect, on_gone=self.controller.room_gone)

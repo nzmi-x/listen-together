@@ -302,3 +302,58 @@ async def test_audio_source_gives_silence_without_a_pipe_and_applies_gain(rig):
     held = Held()
     rig.f.pipe = held
     assert src.read() == SILENCE and held.n == 0              # not caught up yet: silent, and nothing consumed
+
+
+async def test_three_failed_resolves_send_one_unplayable_error_and_stop_trying(rig):
+    sent = []
+
+    async def on_unplayable(key):
+        sent.append(key)
+
+    rig.f.on_unplayable = on_unplayable
+    rig.resolve_error = RuntimeError("404")
+    await rig.f.on_message(rig.state(queue=[T1], playing=True))
+    for _ in range(6):
+        rig.clock.t += RETRY_EVERY_MS
+        await rig.f.tick()
+    await asyncio.sleep(0)
+    assert rig.resolves == ["mono:1"] * 3 and sent == ["mono:1"]       # 3 attempts, one report
+    await rig.f.on_message(rig.timeline(True, 90_000))                 # seek/resume/state do not revive it either
+    await rig.f.on_message(rig.state(queue=[T1], playing=True))
+    rig.clock.t += RETRY_EVERY_MS * 3
+    await rig.f.tick()
+    await asyncio.sleep(0)
+    assert len(rig.resolves) == 3 and sent == ["mono:1"] and rig.f.pipe is None
+
+
+async def test_a_new_track_resets_the_budget(rig):
+    sent = []
+
+    async def on_unplayable(key):
+        sent.append(key)
+
+    rig.f.on_unplayable = on_unplayable
+    rig.resolve_error = RuntimeError("404")
+    await rig.f.on_message(rig.track_msg(T1))
+    for _ in range(3):
+        rig.clock.t += RETRY_EVERY_MS
+        await rig.f.tick()
+    await asyncio.sleep(0)
+    assert sent == ["mono:1"]
+    await rig.f.on_message(rig.track_msg(T2, 1))                       # fresh budget for the next track
+    for _ in range(3):
+        rig.clock.t += RETRY_EVERY_MS
+        await rig.f.tick()
+    await asyncio.sleep(0)
+    assert rig.resolves.count("qobuz:2") == 3 and sent == ["mono:1", "qobuz:2"]
+    rig.resolve_error = None
+    await rig.f.on_message(rig.track_msg(T1))                          # the same key again, new event: tried again
+    assert len(rig.spawned) == 1
+
+
+async def test_controller_unplayable_is_an_error_frame_with_the_room():
+    from tests.test_control import Env
+    env = Env()
+    await env.ctl.unplayable("ytm:track:abc", "ROOM1")
+    assert env.sent[-1] == {"type": "error", "code": "unplayable", "message": "cannot resolve ytm:track:abc",
+                            "room": "ROOM1"}

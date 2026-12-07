@@ -145,8 +145,10 @@ service shows it to every member in `state.bot`. `connected` means "in a voice c
   stays silent until the pipe is within 40 ms of the room clock, skipping buffered frames to catch up. A pipe more than
   300 ms off after that is restarted (at most every 3 s). The follower ticks at 4 Hz.
 - **Start-up watchdog:** 20 s without a first frame counts as a failed attempt (retried up to 3 times).
-- **Bad URLs never crash the bot:** a failed resolve or ffmpeg start is logged and skipped; a failed track is retried up to
-  3 times, and the next track event always gets a fresh attempt.
+- **Bad URLs never crash the bot:** a failed resolve or ffmpeg start is logged and skipped; a failed track is tried 3
+  times in total, then the bot sends `{"type":"error","code":"unplayable","message":"cannot resolve <key>"}` once
+  (relayed to the host) and stays idle until the room changes track (seeks and resumes do not revive it). A new track
+  event gets a fresh budget.
 - The room has no "track ended" event, so the bot goes quiet at the end of a track and waits for the host to advance.
 - Only `http(s)` URLs are passed to ffmpeg (protocol whitelist), and the bot only responds in the configured server.
 

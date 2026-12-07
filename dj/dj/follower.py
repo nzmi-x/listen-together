@@ -5,6 +5,7 @@ so every decision (one restart per track/seek/resume, drift > 300 ms, retries) i
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -78,6 +79,8 @@ class Follower:
         self._gen = 0
         self._streams: dict[str, tuple[Stream, int]] = {}
         self._fails: dict[str, tuple[int, int]] = {}
+        self.on_unplayable: Callable[[str], Awaitable[None]] | None = None  # called once per key whose budget runs out
+        self._tasks: set = set()
         self._last_restart = 0
         self._last_log = 0
         self._finished = False
@@ -189,6 +192,19 @@ class Follower:
         n, _ = self._fails.get(key, (0, 0))
         self._fails[key] = (n + 1, self.clock())
         self._streams.pop(key, None)
+        if n + 1 == MAX_RETRIES:
+            log.warning("giving up on key=%s after %d failed attempts; idle until the room changes track",
+                        key, MAX_RETRIES)
+            if self.on_unplayable is not None:
+                t = asyncio.get_running_loop().create_task(self._report_unplayable(key))
+                self._tasks.add(t)
+                t.add_done_callback(self._tasks.discard)
+
+    async def _report_unplayable(self, key: str) -> None:
+        try:
+            await self.on_unplayable(key)
+        except Exception:
+            log.exception("could not report unplayable key=%s", key)
 
     async def _restart(self, reason: str) -> None:
         """Stop the pipe and start a new one at the room position. At most one spawn per call."""
@@ -200,6 +216,8 @@ class Follower:
         if not (self.playing and cur):
             return
         key = cur["key"]
+        if self._fails.get(key, (0, 0))[0] >= MAX_RETRIES:  # budget spent: only a new track event resets it
+            return
         self._finished = False
         self._last_restart = self.clock()
         try:

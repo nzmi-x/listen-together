@@ -72,6 +72,10 @@ class BotController:
         await self._say({"type": "error", "code": code, "message": message, **({"room": room} if room else {})})
 
     # ---- actions (also used by the /music slash commands) -----------------------------------------------
+    async def unplayable(self, key: str, room: str | None = None) -> None:
+        """The follower gave up on `key` after its retry budget: tell the host once."""
+        await self._error("unplayable", f"cannot resolve {key}"[:256], room or self.room)
+
     async def _close_room(self) -> None:
         f, self.follower, self.room, self.following = self.follower, None, None, False
         if f is not None:
