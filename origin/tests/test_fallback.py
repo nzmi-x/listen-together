@@ -201,7 +201,8 @@ def test_stream_serves_via_fallback_and_says_which_provider(app_env):
     j = c.get("/addon/t/stream/qobuz:1").json()
     assert j["provider"] == "mono" and j["format"] == "flac" and j["url"] == "http://up/mono/m1"
     assert j["bitDepth"] == 16 and j["sampleRate"] == 44100 and j["headers"] == {"X-P": "mono"}
-    assert set(j) == {"url", "format", "quality", "sampleRate", "bitDepth", "headers", "provider"}
+    assert set(j) == {"url", "format", "quality", "audioQuality", "sampleRate", "bitDepth", "headers", "provider"}
+    assert j["audioQuality"] == "16-bit/44.1kHz"
 
 
 def test_stream_accepts_metadata_hints_for_keys_the_server_never_saw(app_env):

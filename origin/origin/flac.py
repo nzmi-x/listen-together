@@ -89,3 +89,17 @@ async def verify(url: str, headers: dict[str, str] | None = None, *,
         return Verdict(False, fmt)
     info = parse_streaminfo(buf)
     return Verdict(info is not None, "flac" if info else "unknown", info)
+
+
+def quality_text(bit_depth: int, sample_rate: int) -> str | None:
+    """"16-bit/44.1kHz" (one decimal) from a real depth and rate; None when either is unknown."""
+    if not bit_depth or not sample_rate:
+        return None
+    return f"{bit_depth}-bit/{sample_rate / 1000:.1f}kHz"
+
+
+def quality_fields(bit_depth: int, sample_rate: int) -> dict:
+    """The textual fields a client needs to call a row lossless: format + audioQuality, derived from a known
+    depth and rate. Empty when the quality is unknown: we never claim flac without it."""
+    text = quality_text(bit_depth, sample_rate)
+    return {"format": "flac", "audioQuality": text} if text else {}

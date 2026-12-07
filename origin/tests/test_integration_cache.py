@@ -44,7 +44,8 @@ def test_prefetch_populates_cache(tmp_path, cd_flac):
     assert cache.get("mono:hires") is None
     assert c.get("/addon/t/prefetch/mono:hires").json() == {"status": "queued"}
     assert cache.get("mono:hires") is not None
-    assert c.get("/addon/t/prefetch/mono:hires").json() == {"status": "cached"}
+    assert c.get("/addon/t/prefetch/mono:hires").json() == {
+        "status": "cached", "bitDepth": 16, "sampleRate": 44100, "format": "flac", "audioQuality": "16-bit/44.1kHz"}
     assert c.get("/addon/t/audio/mono:hires").headers["x-cache"] == "hit"
     assert c.get("/addon/nope/prefetch/mono:hires").status_code == 404
 

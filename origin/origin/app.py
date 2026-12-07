@@ -162,6 +162,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
                        f"{request.headers.get('x-forwarded-host') or request.headers.get('host') or request.url.netloc}"
                 body = json.dumps({"url": f"{base}/addon/{t}/audio/{id}", "format": "flac",
                                    "quality": f"{info.bit_depth}-bit/{info.sample_rate / 1000:g}kHz",
+                                   **flac.quality_fields(info.bit_depth, info.sample_rate),
                                    "sampleRate": info.sample_rate, "bitDepth": info.bit_depth, "headers": {},
                                    "provider": "cache"}, separators=(",", ":")).encode()
                 return Response(b"" if request.method == "HEAD" else body, media_type="application/json",
@@ -181,7 +182,8 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
                                 headers={"Cache-Control": "no-store"})
         i = v.info
         quality = f"{i.bit_depth}-bit/{i.sample_rate / 1000:g}kHz"
-        body = json.dumps({"url": r.url, "format": "flac", "quality": quality, "sampleRate": i.sample_rate,
+        body = json.dumps({"url": r.url, "format": "flac", "quality": quality,
+                           **flac.quality_fields(i.bit_depth, i.sample_rate), "sampleRate": i.sample_rate,
                            "bitDepth": i.bit_depth, "headers": r.headers,
                            "provider": r.provider or id.partition(":")[0]}, separators=(",", ":")).encode()
         headers = {"Cache-Control": "private, max-age=30", "Content-Length": str(len(body))}
@@ -193,8 +195,12 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         auth(t)
         if cache is None:
             raise HTTPException(501, "cache disabled")
-        if cache.get(id) is not None:
-            return {"status": "cached"}
+        if (hit := cache.get(id)) is not None:
+            with hit.open("rb") as fh:
+                info = flac.parse_streaminfo(fh.read(64))
+            q = {"bitDepth": info.bit_depth, "sampleRate": info.sample_rate,
+                 **flac.quality_fields(info.bit_depth, info.sample_rate)} if info else {}
+            return {"status": "cached", **q}
         tasks.add_task(warm, id)
         return {"status": "queued"}
 
@@ -279,7 +285,10 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             res().remember(Track(key=body.key, provider=kp, id=kid, title=body.title, artist=body.artist, album="",
                                  duration_ms=body.durationMs or (known.duration_ms if known else 0),
                                  isrc=body.isrc or (known.isrc if known else None)))
-        return JSONResponse(row, headers={"Cache-Control": "private, max-age=60"})
+        q = row["quality"]
+        out = {**row, **flac.quality_fields(q["bitDepth"], q["sampleRate"]), "bitDepth": q["bitDepth"],
+               "sampleRate": q["sampleRate"]}
+        return JSONResponse(out, headers={"Cache-Control": "private, max-age=60"})
 
     if cache is not None:
         wpath = (library.path.parent if library is not None else cache.root) / "warm.json"

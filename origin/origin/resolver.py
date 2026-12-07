@@ -23,6 +23,8 @@ from typing import Protocol
 
 import httpx
 
+from .flac import quality_fields
+
 log = logging.getLogger("origin.resolver")
 
 ARCOD = "https://arcod.xyz"
@@ -49,7 +51,8 @@ class Track:
         return {"key": self.key, "provider": self.provider, "id": self.id, "title": self.title,
                 "artist": self.artist, "album": self.album, "durationMs": self.duration_ms,
                 "isrc": self.isrc, "cover": self.cover, "bitDepth": self.bit_depth or None,
-                "sampleRate": self.sample_rate or None, "sources": [self.key, *self.also]}
+                "sampleRate": self.sample_rate or None, "sources": [self.key, *self.also],
+                **quality_fields(self.bit_depth, self.sample_rate)}
 
 
 @dataclass(frozen=True)

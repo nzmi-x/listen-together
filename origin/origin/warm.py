@@ -141,7 +141,12 @@ class Warmer:
     def status(self) -> dict:
         return {"queued": len(self.pending), "active": len(self.active), "done": self.ok,
                 "failed": len(self.failed), "bytes": self.bytes, "cachedTracks": self.cache.count(),
-                "cacheCapBytes": self.cache.max_bytes}
+                "cacheCapBytes": self.cache.max_bytes, "failedSamples": self.failed_samples()}
+
+    def failed_samples(self, n: int = 10) -> list[dict]:
+        """The most recent failures, readable without the journal: title, artist and why."""
+        return [{"title": v["job"].get("title", ""), "artist": v["job"].get("artist", ""),
+                 "reason": v.get("reason", "")} for v in list(self.failed.values())[-n:]][::-1]
 
     # ---- work --------------------------------------------------------------------------------------------
     async def process(self, job: dict) -> tuple[str | None, int, str]:
