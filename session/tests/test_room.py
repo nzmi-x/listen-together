@@ -95,12 +95,13 @@ def test_queue_errors():
 def test_trackref_key_is_the_whole_reference():
     with pytest.raises(Exception):
         p.TrackRef()  # key required
-    for bad in ("nocolon", ":x", "UP:1", "mono:"):
+    for bad in ("nocolon", ":x", "mono:", "a b:1"):
         with pytest.raises(Exception):
             p.TrackRef(key=bad)
     ref = p.TrackRef(key="qobuz:9140031")  # from an origin search result: nothing else needed
     assert ref.durationMs is None and not hasattr(ref, "addonBase")
     assert p.TrackRef(key="mono:a:b").key == "mono:a:b"
+    assert p.TrackRef(key="UP:1").key == "up:1"  # uppercase scheme is accepted and normalised
 
 
 def test_track_without_duration_plays_and_seeks_unclamped():
@@ -221,3 +222,29 @@ def test_queue_add_and_remove_answer_with_queue_events_only():
     assert [(t, m["type"]) for t, m in ev] == [("all", "queue")] and len(ev[0][1]["queue"]) == 1
     ev = r.apply({"type": "queue.remove", "index": 0}, 1, "a")  # idle room: nothing else changed
     assert [(t, m["type"]) for t, m in ev] == [("all", "queue")] and ev[0][1]["queue"] == []
+
+
+# ---- track keys ---------------------------------------------------------------
+@pytest.mark.parametrize("raw,stored", [("YouTube:abc", "youtube:abc"), ("ytm:track:xyz", "ytm:track:xyz"),
+                                        ("qobuz:4456425", "qobuz:4456425"), ("mono:Ab_C.d-1", "mono:Ab_C.d-1"),
+                                        ("YTM:Track:XyZ", "ytm:Track:XyZ")])
+def test_keys_are_accepted_with_the_scheme_lowercased_and_the_rest_untouched(raw, stored):
+    r = room(n=0)
+    ev = r.apply({"type": "queue.add", "tracks": [{"key": raw}]}, 0, "a")
+    assert "error" not in kinds(ev)
+    assert r.queue[0].key == stored
+
+
+@pytest.mark.parametrize("bad", ["nocolon", ":abc", "yt:", "yt:a b", "yt :abc", "", "yt:a\tb", ":"])
+def test_broken_keys_are_rejected_with_bad_message(bad):
+    r = room(n=0)
+    ev = r.apply({"type": "queue.add", "tracks": [{"key": bad}]}, 0, "a")
+    assert kinds(ev) == ["error"] and ev[0][1]["code"] == "bad_message" and r.queue == []
+
+
+def test_rejected_key_is_logged_truncated(caplog):
+    r = room(n=0)
+    with caplog.at_level("INFO", logger="session"):
+        r.apply({"type": "queue.add", "tracks": [{"key": "bad key " + "x" * 100}]}, 0, "a")
+    msg = next(m for m in caplog.messages if "bad key" in m)
+    assert "bad key xxxx" in msg and "x" * 60 not in msg and "room=X" in msg

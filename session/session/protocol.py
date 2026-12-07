@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
-KEY_PATTERN = r"^[a-z0-9_-]+:.+$"
+KEY_PATTERN = r"^[A-Za-z0-9_.-]+:[^\s]+$"
 
 
 class _M(BaseModel):
@@ -31,6 +31,13 @@ class TrackRef(BaseModel):
     album: str | None = Field(default=None, max_length=512)
     isrc: str | None = None
     cover: str | None = None
+
+    @field_validator("key")
+    @classmethod
+    def _lower_scheme(cls, v: str) -> str:
+        """Store the scheme lowercased and the rest untouched, so lookups are stable."""
+        scheme, sep, rest = v.partition(":")
+        return scheme.lower() + sep + rest
 
 
 # ---- client -> server -------------------------------------------------------

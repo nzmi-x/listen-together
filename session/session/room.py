@@ -13,10 +13,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import logging
+
 from pydantic import ValidationError
 
 from . import protocol as p
 
+log = logging.getLogger("session")
 MAX_QUEUE = 500
 MAX_MEMBERS = 50
 ADVANCE_EARLY_MS = 250  # hand over this long before the end so renderers never run off the track
@@ -121,6 +124,10 @@ class Room:
         try:
             m = p.client_message.validate_python(msg) if isinstance(msg, dict) else msg
         except ValidationError as e:
+            for err in e.errors():
+                if err["loc"] and err["loc"][-1] == "key":  # diagnosable from the journal; never a token
+                    log.info("reject frame room=%s type=%s bad key=%r", self.code,
+                             msg.get("type") if isinstance(msg, dict) else "?", str(err.get("input"))[:60])
             return [self._err("bad_message", e.errors()[0]["msg"])]
         if not self.has_member(sender):
             return [self._err("not_member", "join the room first")]
