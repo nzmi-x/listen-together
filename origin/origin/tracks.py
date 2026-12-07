@@ -6,6 +6,7 @@ Writes are atomic (tmp file + os.replace) and skipped when nothing changed. Olde
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -79,3 +80,49 @@ class TrackIndex:
     def __len__(self) -> int:
         with self._lock:
             return len(self._rows)
+
+
+class MatchCache:
+    """query hash -> match result, so /match for the same song is free. Persisted like TrackIndex."""
+
+    MAX = 20_000
+
+    def __init__(self, path: Path | None = None, persist: bool = True):
+        self.persist = persist and path is not None
+        self.path = Path(path) if path else Path("matches.json")
+        self._lock = threading.Lock()
+        self._rows: dict[str, dict] = {}
+        if not self.persist:
+            return
+        try:
+            data = json.loads(self.path.read_text())
+            if isinstance(data, dict):
+                self._rows = {k: v for k, v in data.items() if isinstance(v, dict)}
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def hash(title: str, artist: str, duration_ms: int | None, isrc: str | None) -> str:
+        norm = [" ".join((title or "").casefold().split()), " ".join((artist or "").casefold().split()),
+                int(duration_ms or 0), (isrc or "").upper()]
+        return hashlib.sha256(json.dumps(norm).encode()).hexdigest()[:32]
+
+    def get(self, h: str) -> dict | None:
+        with self._lock:
+            return self._rows.get(h)
+
+    def put(self, h: str, row: dict) -> None:
+        with self._lock:
+            self._rows.pop(h, None)
+            self._rows[h] = row
+            while len(self._rows) > self.MAX:
+                self._rows.pop(next(iter(self._rows)))
+            if not self.persist:
+                return
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_name(self.path.name + ".tmp")
+                tmp.write_text(json.dumps(self._rows, separators=(",", ":"), sort_keys=True))
+                os.replace(tmp, self.path)
+            except OSError:
+                pass

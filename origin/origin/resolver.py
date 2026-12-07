@@ -195,6 +195,46 @@ def fallback_candidates(tracks: list[Track], meta: Track, tol: int = DURATION_TO
     return [t for *_k, t in sorted(out, key=lambda x: x[:3])]
 
 
+MATCH_DURATION_TOL_MS = 3000
+MATCH_MIN_SCORE = 0.7
+
+
+def _words(x: str) -> set[str]:
+    return set(re.sub(r"[^\w]+", " ", x.casefold()).split())
+
+
+def artist_ok(want: str, got: str) -> bool:
+    """Loose artist guard: YouTube says "Daft Punk - Topic" or "DaftPunkVEVO", providers say "Daft Punk"."""
+    a, b = _words(want), _words(got)
+    if not a or not b:
+        return False
+    squash = lambda x: re.sub(r"[^\w]", "", x.casefold())  # noqa: E731
+    sa, sb = squash(want), squash(got)
+    return bool(a & b) or (len(sb) >= 3 and sb in sa) or (len(sa) >= 3 and sa in sb)
+
+
+def score_match(t: Track, *, title: str, artist: str, duration_ms: int | None, isrc: str | None,
+                tol: int = MATCH_DURATION_TOL_MS) -> tuple[str, float] | None:
+    """How well `t` is the wanted recording: ("isrc", 1.0), ("title", 0..1) or None when a guard fails.
+
+    Guards: duration within `tol` when known; an equal ISRC proves identity, a different one rules it out;
+    otherwise the core title must match and the artist must overlap."""
+    diff = abs(t.duration_ms - duration_ms) if duration_ms else None
+    if diff is not None and t.duration_ms and diff > tol:
+        return None
+    if isrc and t.isrc:
+        if t.isrc.upper() == isrc.upper():
+            return "isrc", 1.0
+        return None
+    if base_title(t.title) != base_title(title) or not base_title(title):
+        return None
+    if not artist_ok(artist, t.artist):
+        return None
+    closeness = 1.0 if diff is None else 1 - diff / tol
+    exact = " ".join(t.title.casefold().split()) == " ".join(title.casefold().split())
+    return "title", round(0.6 + 0.2 * closeness + (0.2 if exact else 0.1), 3)
+
+
 RESOLVE_CACHE_TTL_S = 600
 META_MAX = 5000
 MAX_FALLBACK_TRIES = 3
@@ -237,6 +277,31 @@ class Resolver:
 
     def known(self, key: str) -> Track | None:
         return self.meta.get(key) or (self.index.get(key) if self.index is not None else None)
+
+    async def match(self, *, title: str, artist: str, duration_ms: int | None = None,
+                    isrc: str | None = None) -> list[tuple[Track, str, float]]:
+        """Candidates for a recording known only by metadata, best first: (track, "isrc"|"title", score).
+
+        Providers are searched in order (ISRC first when given); ISRC matches outrank title matches."""
+        out: list[tuple[Track, str, float]] = []
+        seen: set[str] = set()
+        queries = ([isrc] if isrc else []) + ([f"{artist} {title}".strip()] if title else [])
+        for p in self.providers:
+            for q in queries:
+                try:
+                    found = await p.search(q)
+                except _FAILS as e:
+                    log.warning("match search on %s failed: %s", p.name, why(e))
+                    continue
+                self.remember(*found)
+                for t in found:
+                    sc = score_match(t, title=title, artist=artist, duration_ms=duration_ms, isrc=isrc)
+                    if sc and t.key not in seen and sc[1] >= MATCH_MIN_SCORE:
+                        seen.add(t.key)
+                        out.append((t, sc[0], sc[1]))
+            if out:
+                break  # the primary provider had something plausible; do not mix in lower quality
+        return sorted(out, key=lambda x: (-x[2], abs(x[0].duration_ms - (duration_ms or x[0].duration_ms))))
 
     @classmethod
     def default(cls, client: httpx.AsyncClient, index=None) -> "Resolver":

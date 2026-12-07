@@ -8,20 +8,34 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from . import flac
 from .ingest import IngestRequest, Ingestor
 from .resolver import NoProvider, Resolver, Track
+from .tracks import MatchCache
 
 _FORWARD = ("content-range", "content-length", "accept-ranges", "etag", "last-modified")
 _MIME = {"flac": "audio/flac", "mp4": "audio/mp4", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
 
 
+class MatchRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    artist: str = Field(default="", max_length=300)
+    durationMs: int | None = Field(default=None, ge=0)
+    isrc: str | None = Field(default=None, max_length=32)
+    key: str | None = Field(default=None, max_length=200)  # the caller's own (e.g. ytm:) key, remembered for fallback
+
+
+MAX_MATCH_TRIES = 3
+
+
 def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: str | None = None,
-               cache=None, library=None, index=None) -> FastAPI:
+               cache=None, library=None, index=None, matches=None) -> FastAPI:
     token = token or os.environ.get("LISTEN_TOKEN") or "dev"
-    state: dict = {"client": client, "resolver": resolver, "verdicts": {}}
+    state: dict = {"client": client, "resolver": resolver, "verdicts": {}, "matches": matches or MatchCache(
+        index.path.with_name("matches.json") if index is not None else None, persist=index is not None)}
 
     def http() -> httpx.AsyncClient:
         if state["client"] is None:
@@ -187,6 +201,40 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         if "ingestor" not in state:
             state["ingestor"] = Ingestor(res(), cache, library, http())
         return state["ingestor"]
+
+    @app.post("/addon/{t}/match")
+    async def match(t: str, body: MatchRequest):
+        """Map a track known only by metadata (e.g. a YouTube key) to a verified lossless provider key."""
+        auth(t)
+        h = MatchCache.hash(body.title, body.artist, body.durationMs, body.isrc)
+        row = state["matches"].get(h)
+        if row is None:
+            found = await res().match(title=body.title, artist=body.artist, duration_ms=body.durationMs,
+                                      isrc=body.isrc)
+            for cand, by, score in found[:MAX_MATCH_TRIES]:
+                try:
+                    r = await res().resolve(cand.key)
+                    v = await verdict(cand.key, r)
+                except (NoProvider, KeyError, httpx.HTTPError, ValueError):
+                    continue
+                if not v.ok or v.info is None:
+                    continue
+                row = {"key": cand.key, "quality": {"bitDepth": v.info.bit_depth, "sampleRate": v.info.sample_rate},
+                       "matchedBy": by, "score": score}
+                state["matches"].put(h, row)
+                break
+        if row is None:
+            return JSONResponse({"error": "no match"}, status_code=404, headers={"Cache-Control": "no-store"})
+        # Record what we learned so a later bare /stream/<key> can fall back (matched key and the caller's key).
+        known = res().known(row["key"])
+        if known is not None:
+            res().remember(known)
+        if body.key:
+            kp, _, kid = body.key.partition(":")
+            res().remember(Track(key=body.key, provider=kp, id=kid, title=body.title, artist=body.artist, album="",
+                                 duration_ms=body.durationMs or (known.duration_ms if known else 0),
+                                 isrc=body.isrc or (known.isrc if known else None)))
+        return JSONResponse(row, headers={"Cache-Control": "private, max-age=60"})
 
     @app.post("/addon/{t}/ingest")
     async def ingest(t: str, body: IngestRequest):
