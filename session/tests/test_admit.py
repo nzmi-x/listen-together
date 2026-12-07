@@ -128,12 +128,76 @@ def test_same_user_and_seat_replace_the_old_socket(owned):
             assert len([m for m in n["members"]]) == 2           # host + the guest, once
 
 
-def test_same_user_with_the_legacy_client_id_still_replaces(owned):
+def test_naming_a_seat_without_its_secret_is_refused_even_for_the_same_user(owned):
     world, host, guest, code, _ = owned
     with world.join(guest, code, "&client=phone1") as old:
         s = first(old)
-        with world.c.websocket_connect(url(code, guest, client="phone1")) as new:     # old clients: no seat param
-            assert first(new)["you"] == s["you"]
+        for q in ({"client": "phone1"}, {"client": s["you"]}):             # legacy id or public id, no seat
+            assert refused(world, url(code, guest, **q)) == (4403, "seat taken")
+        old.send_json({"type": "ping", "t0": 1})
+        assert old.receive_json()["type"] == "pong"                           # never replaced
+
+
+def _snapshot(world, code):
+    reg = world.app.state.registry
+    return (dict(reg.conns[code]), dict(reg.member_user), [m.id for m in reg.rooms[code].members],
+            reg.rooms[code].host_id, dict(reg.seats), dict(reg.client_mid))
+
+
+def test_live_repro_bare_client_mid_is_refused_and_nothing_is_mutated(world):
+    """The exact sequence seen on lite: host joins as a user, a thief names the host's member id (no seat)."""
+    host, thief = world.user("Host"), world.user("Thief")
+    code = world.c.post("/rooms").json()["code"]
+    with world.c.websocket_connect(url(code, host, name="A")) as h:
+        s = first(h)
+        before = _snapshot(world, code)
+        # a registered thief who even holds an admission grant, an anonymous one, and the same user without a seat
+        world.app.state.knocks.grant(code, thief["userId"], world.clock())
+        assert refused(world, url(code, thief, name="Thief", client=s["you"])) == (4403, "seat taken")
+        assert refused(world, url(code, name="Thief", client=s["you"])) == (4403, "seat taken")
+        assert refused(world, url(code, host, name="A", client=s["you"])) == (4403, "seat taken")
+        assert _snapshot(world, code) == before                                # conns/member_user/room untouched
+        assert world.app.state.registry.member_user[(code, s["you"])] == host["userId"]
+        h.send_json({"type": "ping", "t0": 1})
+        assert h.receive_json()["type"] == "pong"                              # the host socket was never closed
+        assert world.app.state.registry.rooms[code].host_id == s["you"]
+
+
+def test_a_stolen_seat_secret_does_not_work_for_another_uid_or_an_anonymous_caller(world):
+    host, thief = world.user("Host"), world.user("Thief")
+    code = world.c.post("/rooms").json()["code"]
+    with world.c.websocket_connect(url(code, host)) as h:
+        s = first(h)
+        world.app.state.knocks.grant(code, thief["userId"], world.clock())
+        before = _snapshot(world, code)
+        assert refused(world, url(code, thief, client=s["you"], seat=s["seat"])) == (4403, "seat taken")
+        assert refused(world, url(code, client=s["you"], seat=s["seat"])) == (4403, "seat taken")   # anonymous
+        assert _snapshot(world, code) == before
+
+
+def test_a_seat_secret_with_a_client_naming_someone_else_is_refused(world):
+    host, guest = world.user("Host"), world.user("Guest")
+    code = world.c.post("/rooms").json()["code"]
+    with world.c.websocket_connect(url(code, host)) as h:
+        hs = first(h)
+        with world.join(guest, code) as g:
+            gs = first(g)
+            assert refused(world, url(code, guest, seat=gs["seat"], client=hs["you"])) == (4403, "seat taken")
+            assert world.app.state.registry.rooms[code].host_id == hs["you"]
+
+
+def test_same_uid_and_seat_still_replace_the_host_socket(world):
+    host = world.user("Host")
+    code = world.c.post("/rooms").json()["code"]
+    with world.c.websocket_connect(url(code, host)) as h:
+        s = first(h)
+        with world.c.websocket_connect(url(code, host, seat=s["seat"], client=s["you"])) as h2:
+            n = first(h2)
+            assert n["you"] == s["you"] == n["hostId"] and n["seat"] == s["seat"]
+            with pytest.raises(Exception) as e:
+                h.receive_json()
+            assert getattr(e.value, "code", None) == 4000
+            assert world.app.state.registry.member_user[(code, s["you"])] == host["userId"]
 
 
 def test_a_different_uid_cannot_take_the_seat(owned):

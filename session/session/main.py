@@ -435,27 +435,30 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             return
         now = clock()
         client_id = (client or "")[:64] or None
-        rec = reg.seat(r.code, seat)  # a live reconnect credential for this room
-        claimed = None                # the existing member this socket says it is
-        if rec is not None:
-            claimed = rec["mid"]
-        elif client_id:
+        # A seat is claimed ONLY by presenting its secret together with the user that owns it. Naming a member
+        # (by its public id or a legacy client id) without that secret never takes it over, whoever asks.
+        rec = reg.seat(r.code, seat)
+        named = None
+        if client_id:
             cand = reg.client_mid.get((r.code, client_id)) or client_id
-            claimed = cand if r.has_member(cand) else None
-        if rec is not None and rec["uid"] is not None and rec["uid"] != uid:
-            claimed, why = "?", "seat belongs to another user"
-        elif rec is None and claimed is not None and (reg.member_user.get((r.code, claimed)) is None
-                                                      or reg.member_user.get((r.code, claimed)) != uid):
-            why = "seat is held by another member"
-        else:
-            why = ""
-        if why:
+            named = cand if r.has_member(cand) else None
+        claimed, why = None, ""
+        if rec is not None:
+            if rec["uid"] != uid:
+                why = "seat belongs to another user"
+            elif named is not None and named != rec["mid"]:
+                why = "client names another member's seat"
+            else:
+                claimed = rec["mid"]
+        elif named is not None:
+            why = "seat is held by another member (its secret is required)"
+        if why:  # refused before anything is touched: reg.conns, member_user and the room are unchanged
             await _reject(ws, 4403, "seat taken", room=r.code, user=_tag(user), authed=bool(uid), why=repr(why))
             return
         owner = reg.room_owner(r)
         if owner is not None:
             own = uid is not None and uid in (owner, reg.owners.get(r.code))
-            ok = own or (rec is not None and uid is not None) or (claimed is not None and uid is not None)
+            ok = own or rec is not None  # a live seat of this user (or of an anonymous member already inside)
             if not ok and uid is not None:
                 ok = bool(admit and knocks.consume(admit, r.code, uid, now)) or knocks.take_grant(r.code, uid, now)
             if not ok:
