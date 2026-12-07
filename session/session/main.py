@@ -688,9 +688,10 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
                     live["exp"] = clock() + SEAT_TTL_MS
                 if client_id and reg.client_mid.get((r.code, client_id)) == mid:
                     del reg.client_mid[(r.code, client_id)]
-                await asyncio.shield(_dispatch(reg, r, mid, r.apply({"type": "leave"}, clock(), mid)))  # see _renderer
-                if not r.members:
+                leave = r.apply({"type": "leave"}, clock(), mid)
+                if not r.members:  # before any await: a cancelled handler must still leave the room reapable
                     reg.empty_since[r.code] = clock()
+                await asyncio.shield(_dispatch(reg, r, mid, leave))  # see _renderer
 
     async def push_bot() -> None:
         """The lobby bot changed: recompute what every room shows and tell the members of rooms where it changed."""

@@ -1,4 +1,6 @@
 """Every user has one permanent room, addressed by owner: /rooms/mine, room policy, invites, join by owner."""
+import time
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -233,6 +235,12 @@ def test_a_permanent_room_comes_back_after_it_was_reaped(world):
     code = mine(world, owner)["code"]
     with world.c.websocket_connect(by_owner(owner, owner)) as ws:
         first(ws)
+    reg = world.app.state.registry
+    for _ in range(200):                                                      # the server's leave runs after the close
+        if code in reg.empty_since:
+            break
+        time.sleep(0.01)
+    assert code in reg.empty_since
     world.clock.t += EMPTY_TTL_MS + 1
     assert world.app.state.registry.get("ZZZZZZ") is None                    # reap runs on lookups
     assert code not in world.app.state.registry.rooms
