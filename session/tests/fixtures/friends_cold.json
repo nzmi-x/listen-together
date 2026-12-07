@@ -1,0 +1,22 @@
+{
+  "friends": [
+    {
+      "listening": "null",
+      "name": "str",
+      "online": "bool",
+      "policy": "str",
+      "room": {
+        "invited": "bool",
+        "joinable": "str",
+        "listening": "null",
+        "members": "int",
+        "policy": "str"
+      },
+      "userId": "str"
+    }
+  ],
+  "room": {
+    "invited": [],
+    "policy": "str"
+  }
+}

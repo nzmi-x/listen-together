@@ -132,7 +132,7 @@ def test_state_is_attributed_to_the_named_room_and_other_rooms_see_elsewhere(env
         # B's host cannot stop or re-volume a bot that is playing for room A, but may take it over with start
         hb.send_json({"type": "bot.stop"})
         e = drain_until(hb, "error")
-        assert e["code"] == "bot_elsewhere" and a in e["message"]
+        assert e["code"] == "bot_elsewhere" and a not in e["message"] and e["reason"] == "elsewhere"
         hb.send_json({"type": "bot.volume", "percent": 10})
         assert drain_until(hb, "error")["code"] == "bot_elsewhere"
         hb.send_json({"type": "bot.start"})

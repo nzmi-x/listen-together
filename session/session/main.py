@@ -62,6 +62,7 @@ class Registry:
         self.client_mid: dict[tuple[str, str], str] = {}   # (room code, legacy client=) -> member id
         self.owners: dict[str, str] = {}                   # room code -> the user who owns it (first user host)
         self.permanent: dict[str, str] = {}                # room code -> owner: every user's own permanent room
+        self.policy_of: Callable[[str], str | None] = lambda owner: None  # set by create_app: owner -> room policy
 
     def owner_of(self, room: Room) -> str | None:
         """The user behind the room's current host (None for an anonymous host)."""
@@ -76,6 +77,23 @@ class Registry:
         if rec is None or (rec["exp"] is not None and rec["exp"] <= self.clock()):
             return None
         return rec
+
+    def drop_mid(self, code: str, mid: str) -> WebSocket | None:
+        """Take one member out of the registry's books (seat, user link, legacy client id). -> its live socket."""
+        for key, rec in list(self.seats.items()):
+            if key[0] == code and rec["mid"] == mid:
+                del self.seats[key]
+        self.mid_seat.pop((code, mid), None)
+        self.member_user.pop((code, mid), None)
+        for k in [k for k, v in self.client_mid.items() if k[0] == code and v == mid]:
+            del self.client_mid[k]
+        return self.conns.get(code, {}).pop(mid, None)
+
+    def drop_user(self, code: str, uid: str) -> list[tuple[str, WebSocket | None]]:
+        """Remove `uid`'s seats and live memberships from room `code`, and nobody else's. -> [(member id, socket)]."""
+        mids = {m for (c, m), u in self.member_user.items() if c == code and u == uid}
+        mids |= {rec["mid"] for (c, _s), rec in self.seats.items() if c == code and rec["uid"] == uid}
+        return [(m, self.drop_mid(code, m)) for m in mids]
 
     def rooms_of(self, uid: str) -> list[str]:
         return [c for (c, _m), u in self.member_user.items() if u == uid]
@@ -111,7 +129,9 @@ class Registry:
                 return code
 
     def _open(self, code: str) -> Room:
-        self.rooms[code] = Room(code=code, bot=bot_view(code, self.bot_global), bot_lobby=self.lobby is not None)
+        owner = self.permanent.get(code)
+        self.rooms[code] = Room(code=code, bot=bot_view(code, self.bot_global), bot_lobby=self.lobby is not None,
+                                policy=self.policy_of(owner) if owner else None)
         self.conns[code] = {}
         self.empty_since[code] = self.clock()
         return self.rooms[code]
@@ -238,6 +258,7 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
     presence = Presence()
     ownrooms = OwnerRooms(store)
     reg.permanent.update(ownrooms.by_code())
+    reg.policy_of = lambda owner: ownrooms.policy(owner) if ownrooms.get(owner) else None
     app.state.ownrooms = ownrooms
     app.state.registry, app.state.identity, app.state.friends = reg, identity, friends
     app.state.knocks, app.state.presence = knocks, presence
@@ -307,14 +328,14 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
     def room_ref(x: str) -> tuple[str | None, Room]:
         """`x` is an owner's userId (their permanent room) or a room code: -> (owner or None, live room)."""
         if x in store.data["users"]:
-            return x, open_room(x)[1]
+            return x, open_room(x)[1]  # a lookup that may create the owner's room: only for callers that must have it
         room = reg.get(x)
         if room is None:
             raise HTTPException(404, "unknown room")
         return reg.permanent.get(room.code), room
 
     def room_view(owner: str, viewer: str | None, now: int) -> dict:
-        """What `viewer` sees of `owner`'s room: {joinable, members, listening, invited}. No room code in it."""
+        """What `viewer` sees of `owner`'s room: {joinable, policy, members, listening, invited}. No room code in it."""
         rec = ownrooms.get(owner)
         room = reg.rooms.get(rec["code"]) if rec else None  # never creates a room just to describe it
         joinable = entry(owner, viewer)
@@ -326,7 +347,7 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         if joinable != "closed" and room and room.members and t:
             listening = {"title": t.title, "artist": t.artist, "album": t.album,
                          "positionMs": room.current_position(now), "playing": room.playing}
-        return {"joinable": joinable, "members": n, "listening": listening,
+        return {"joinable": joinable, "policy": ownrooms.policy(owner), "members": n, "listening": listening,
                 "invited": ownrooms.is_invited(owner, viewer)}
 
     @app.get("/rooms/mine")
@@ -343,7 +364,30 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
     async def rooms_mine_policy(body: RoomPolicyBody, me: str = Depends(authed)):
         rec = ownrooms.set_policy(me, body.policy, reg.new_code)
         reg.permanent[rec["code"]] = me
+        if (live := reg.rooms.get(rec["code"])) is not None:
+            live.policy = rec["policy"]
+            if live.members:
+                await _dispatch(reg, live, "", [("members", live.snapshot(clock()))])  # the lock shows at once
+            if rec["policy"] == "private":  # a private room holds only its owner and invited users
+                for m in list(live.members):
+                    uid = reg.member_user.get((live.code, m.id))
+                    if uid != me and not ownrooms.is_invited(me, uid):
+                        await eject(live, [(m.id, reg.drop_mid(live.code, m.id))], "room is private")
         return {"ok": True, "policy": rec["policy"]}
+
+    async def eject(room: Room, gone: list[tuple[str, WebSocket | None]], reason: str) -> None:
+        """Close `gone` sockets and take their members out of the room; the rest are told. The registry has already
+        forgotten them, so a late close from their handler cannot evict anyone."""
+        for mid, ws in gone:
+            if ws is not None:
+                try:
+                    await ws.close(code=4403, reason=reason)
+                except Exception:
+                    pass
+            leave = room.apply({"type": "leave"}, clock(), mid)
+            if not room.members:
+                reg.empty_since[room.code] = clock()
+            await _dispatch(reg, room, mid, leave)
 
     def owner_only(owner_id: str, me: str) -> None:
         if owner_id not in store.data["users"]:
@@ -374,7 +418,12 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         owner_only(owner_id, me)
         ownrooms.uninvite(me, user_id)
         if rec := ownrooms.get(me):
-            knocks.grants.pop((rec["code"], user_id), None)
+            knocks.revoke(rec["code"], user_id)  # grants, unspent admit tokens and any pending knock
+            if rec["policy"] == "private":  # no door left: seats and live sockets of that user go too
+                if (live := reg.rooms.get(rec["code"])) is not None:
+                    await eject(live, reg.drop_user(rec["code"], user_id), "invite revoked")
+                else:
+                    reg.drop_user(rec["code"], user_id)
         return {"ok": True, "invites": ownrooms.invites(me)}
 
     # ---- friends ----------------------------------------------------------------
@@ -419,7 +468,7 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
                         "policy": friends.policy(me, fid), "listening": listening_for(me, fid, now),
                         "room": room_view(fid, me, now)})
         out.sort(key=lambda f: (not f["online"], f["name"].casefold()))
-        return {"friends": out}
+        return {"friends": out, "room": {"policy": ownrooms.policy(me), "invited": ownrooms.invites(me)}}
 
     @app.post("/friends/{friend_id}/policy")
     async def friends_policy(friend_id: str, body: PolicyBody, me: str = Depends(authed)):
@@ -449,12 +498,25 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
 
     lobby: dict[str, dict[int, WebSocket]] = {}  # userId -> room-less sockets
 
+    def host_can_answer(room: Room, owner: str) -> bool:
+        """An Ask-first knock is only worth sending when the owner sits in their room with a live socket."""
+        return reg.owner_of(room) == owner and reg.conns.get(room.code, {}).get(room.host_id) is not None
+
     @app.post("/rooms/{code}/knock")
     async def knock(code: str, me: str = Depends(authed)):
         """`code` is a room code or the owner's userId. A permanent room follows its room policy (public: in,
         private: only invited, ask: the host answers); other rooms use the host's per-person policy."""
-        perm_owner, room = room_ref(code)
         now = clock()
+        if code in store.data["users"] and ownrooms.get(code) is None and code != me:
+            # Nobody has ever opened this room, so nobody can answer: look, don't create. A person who is let in
+            # without asking (per-person "always"; their room is created below) is the only way past here.
+            e = entry(code, me)
+            if e in ("knock", "closed"):
+                if not knocks.allow((me, code), now):
+                    raise HTTPException(429, "too many knocks", headers={"Retry-After": "60"})
+                return {"status": "denied", "token": None,
+                        **({"reason": "host_offline"} if e == "knock" else {})}
+        perm_owner, room = room_ref(code)
         host = reg.room_owner(room)
         if not knocks.allow((me, host or f"room:{room.code}"), now):
             raise HTTPException(429, "too many knocks", headers={"Retry-After": "60"})
@@ -467,6 +529,8 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             if e in ("open", "invite"):
                 return {"status": "admitted", "token": knocks.issue(room.code, me, host, now)}
             policy = "ask"
+            if policy == "ask" and not host_can_answer(room, perm_owner):
+                return {"status": "denied", "token": None, "reason": "host_offline"}
         else:
             # Any registered identity may knock; the host's policy for that person decides (default "ask").
             # An anonymous host (no user=) has no policies and admits nobody.
@@ -593,7 +657,7 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         perm_owner = reg.permanent.get(r.code)
         if perm_owner is not None:  # a user's permanent room: the room policy decides
             e = entry(perm_owner, uid)
-            ok = rec is not None or e in ("own", "open", "invite")
+            ok = e in ("own", "open", "invite") or (rec is not None and e != "closed")  # a seat never outranks "closed"
             if not ok and e == "knock" and uid is not None:
                 ok = bool(admit and knocks.consume(admit, r.code, uid, now)) or knocks.take_grant(r.code, uid, now)
             if not ok:

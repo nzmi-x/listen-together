@@ -70,6 +70,7 @@ class Room:
     bot: dict | None = None  # {connected (in voice), following, volume, muted}; None until a renderer first attaches
     fresh: set[str] = field(default_factory=set)  # members sent their join snapshot whose first hello is still due
     bot_attached: bool = False  # a bot renderer socket is connected to this room right now
+    policy: str | None = None  # a permanent room's entry policy, mirrored from the owner record; None otherwise
     bot_lobby: bool = False  # the process-wide lobby bot is connected: it can be commanded from any room
 
     # ---- reads -------------------------------------------------------------
@@ -85,12 +86,15 @@ class Room:
         return pos
 
     def snapshot(self, now_ms: int, viewer: str | None = None) -> dict:
-        return p.State(
+        s = p.State(
             queue=self.queue, index=self.index, playing=self.playing,
             positionMs=self.anchor_pos_ms, at=self.anchor_at_ms, serverTime=now_ms,
             hostId=self.host_id, members=[p.Member(id=m.id, name=m.name) for m in self.members],
-            you=viewer, name=self.name or None, hostName=self._host_name(), bot=self.bot,
+            you=viewer, name=self.name or None, hostName=self._host_name(), bot=self.bot, policy=self.policy,
         ).model_dump()
+        if s["policy"] is None:
+            del s["policy"]  # only a user's permanent room carries one: other rooms keep their exact legacy shape
+        return s
 
     def _host_name(self) -> str | None:
         return next((m.name for m in self.members if m.id == self.host_id), None)
@@ -114,8 +118,8 @@ class Room:
         return "all", self.snapshot(now_ms)
 
     @staticmethod
-    def _err(code: str, message: str) -> Event:
-        return "sender", p.Error(code=code, message=message).model_dump()
+    def _err(code: str, message: str, reason: str | None = None) -> Event:
+        return "sender", p.Error(code=code, message=message, reason=reason).model_dump(exclude_none=True)
 
     # ---- the one mutator ----------------------------------------------------
     def apply(self, msg: dict | p.BaseModel, now_ms: int, sender: str = "") -> list[Event]:
@@ -147,7 +151,7 @@ class Room:
             if not (self.bot_attached or self.bot_lobby):
                 return [self._err("no_bot", "no bot is connected")]
             if t in ("bot.stop", "bot.volume", "bot.mute") and self.bot and self.bot.get("reason") == "elsewhere":
-                return [self._err("bot_elsewhere", f"the bot is in room {self.bot['room']}; start it here first")]
+                return [self._err("bot_elsewhere", "the bot is in another room; start it here first", reason="elsewhere")]
             # state changes only when the bot answers (bot.state / bot.channels); bot.refresh is a channel-list request
             return [("bot", CHANNELS_REQUEST if t == "bot.refresh" else m.model_dump(exclude_unset=True))]
 

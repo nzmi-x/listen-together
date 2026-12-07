@@ -225,6 +225,7 @@ class State(_M):
     name: str | None = None      # room label: display name of whoever opened the room
     hostName: str | None = None  # display name of the current host
     bot: BotInfo | None = None   # renderer state; null until a bot has ever attached to this room
+    policy: Literal["public", "ask", "private"] | None = None  # a user's permanent room: its entry policy (public|ask|private); null for other rooms
 
 
 class Track(_M):
@@ -257,6 +258,7 @@ class Error(_M):
     type: Literal["error"] = "error"
     code: str
     message: str
+    reason: str | None = None  # machine-readable cause, e.g. "elsewhere"; `message` is human text and never carries a room code
 
 
 # ---- friends / knock (Phase 6) ----------------------------------------------------

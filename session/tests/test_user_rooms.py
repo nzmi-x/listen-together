@@ -86,18 +86,18 @@ def test_mine_reports_members_and_what_is_playing(world):
 # ---- friends payload: open / knock / invite / closed ---------------------------------------------------------
 def test_policy_changes_show_up_in_the_friends_payload(world):
     owner, viewer = world.user("Owner"), world.user("Viewer")
-    assert row_of(world, viewer, owner) == {"joinable": "knock", "members": 0, "listening": None, "invited": False}
+    assert row_of(world, viewer, owner) == {"joinable": "knock", "policy": "ask", "members": 0, "listening": None, "invited": False}
     set_policy(world, owner, "public")
     assert row_of(world, viewer, owner)["joinable"] == "open"
     set_policy(world, owner, "private")
-    assert row_of(world, viewer, owner) == {"joinable": "closed", "members": 0, "listening": None, "invited": False}
+    assert row_of(world, viewer, owner) == {"joinable": "closed", "policy": "private", "members": 0, "listening": None, "invited": False}
     assert world.c.post(f"/rooms/{owner['userId']}/invite", json={"userId": viewer["userId"]},
                         headers=owner["h"]).status_code == 200
     assert row_of(world, viewer, owner)["joinable"] == "invite" and row_of(world, viewer, owner)["invited"] is True
     set_policy(world, owner, "ask")
     assert row_of(world, viewer, owner)["joinable"] == "invite"             # an invite skips the knock
     world.c.delete(f"/rooms/{owner['userId']}/invite/{viewer['userId']}", headers=owner["h"])
-    assert row_of(world, viewer, owner) == {"joinable": "knock", "members": 0, "listening": None, "invited": False}
+    assert row_of(world, viewer, owner) == {"joinable": "knock", "policy": "ask", "members": 0, "listening": None, "invited": False}
 
 
 def test_per_person_policy_still_applies(world):
@@ -142,7 +142,7 @@ def test_friends_payload_never_discloses_a_room_code_and_hides_listening_when_cl
 def test_friends_works_for_a_user_whose_room_was_never_opened_and_creates_nothing(world):
     a, b = world.user("A"), world.user("B")
     row = world.friends(a)[b["userId"]]
-    assert row["room"] == {"joinable": "knock", "members": 0, "listening": None, "invited": False}
+    assert row["room"] == {"joinable": "knock", "policy": "ask", "members": 0, "listening": None, "invited": False}
     assert world.app.state.ownrooms.get(b["userId"]) is None and world.app.state.registry.permanent == {}
     assert len(world.app.state.registry.rooms) == 0                          # viewing a friend made no room
 

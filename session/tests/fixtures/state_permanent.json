@@ -1,0 +1,22 @@
+{
+  "at": "int",
+  "bot": "null",
+  "hostId": "str",
+  "hostName": "str",
+  "index": "int",
+  "members": [
+    {
+      "id": "str",
+      "name": "str"
+    }
+  ],
+  "name": "str",
+  "playing": "bool",
+  "policy": "str",
+  "positionMs": "int",
+  "queue": [],
+  "seat": "str",
+  "serverTime": "int",
+  "type": "str",
+  "you": "str"
+}

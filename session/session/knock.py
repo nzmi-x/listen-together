@@ -78,6 +78,13 @@ class Knocks:
     def drain(self, user: str, now: int) -> list[dict]:
         return [m for exp, m in self.results.pop(user, []) if exp > now]
 
+    def revoke(self, code: str, user: str) -> None:
+        """`user`'s access to room `code` was withdrawn: drop their grant, unspent tokens and pending knock."""
+        self.grants.pop((code, user), None)
+        self.pending.pop((code, user), None)
+        for t in [t for t, v in self.tokens.items() if v["code"] == code and v["user"] == user]:
+            del self.tokens[t]
+
     def purge_pair(self, a: str, b: str) -> None:
         """Friendship ended: drop any pending knock or token between the two (either direction)."""
         pair = {a, b}
