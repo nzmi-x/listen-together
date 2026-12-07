@@ -77,6 +77,11 @@ class TrackIndex:
         except (KeyError, TypeError, ValueError):
             return None
 
+    def owners(self, bare: str) -> list[str]:
+        """Keys of the form "<provider>:<bare>" in the index."""
+        with self._lock:
+            return sorted(k for k in self._rows if k.partition(":")[2] == bare)
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._rows)

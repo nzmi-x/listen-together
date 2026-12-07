@@ -27,6 +27,14 @@ class WarmRequest(BaseModel):
     tracks: list[Any] = Field(max_length=MAX_PER_CALL)  # items are validated one by one (bad ones are `rejected`)
 
 
+class AmbiguousId(Exception):
+    """A bare id (no "provider:" prefix) that does not map to exactly one known track."""
+
+    def __init__(self, providers: list[str]):
+        super().__init__("ambiguous id")
+        self.providers = providers
+
+
 class MatchRequest(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     artist: str = Field(default="", max_length=300)
@@ -126,6 +134,21 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         except (KeyError, httpx.HTTPError, ValueError) as e:
             raise HTTPException(404, f"cannot resolve {key}: {e}")
 
+    def canon(id: str) -> str:
+        """"provider:id" is canonical. A bare id is accepted only when exactly one known track owns it; with none
+        or several it is refused, never guessed (qobuz:N and mono:N can be different songs)."""
+        if ":" in id:
+            return id
+        owners = res().owners(id) if hasattr(res(), "owners") else []
+        if len(owners) == 1:
+            return owners[0]
+        raise AmbiguousId([k.partition(":")[0] for k in owners])
+
+    @app.exception_handler(AmbiguousId)
+    async def ambiguous(_req: Request, e: AmbiguousId):
+        return JSONResponse({"error": "ambiguous id", "providers": e.providers}, status_code=404,
+                            headers={"Cache-Control": "no-store"})
+
     @app.exception_handler(NoProvider)
     async def no_provider(_req: Request, e: NoProvider):
         return JSONResponse(e.body(), status_code=404, headers={"Cache-Control": "no-store"})
@@ -153,6 +176,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
     async def stream(t: str, id: str, request: Request, title: str | None = None, artist: str | None = None,
                      durationMs: int | None = None, isrc: str | None = None):
         auth(t)
+        id = canon(id)
         if cache is not None and (hit := cache.get(id)) is not None:
             with hit.open("rb") as fh:
                 info = flac.parse_streaminfo(fh.read(64))
@@ -195,6 +219,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         auth(t)
         if cache is None:
             raise HTTPException(501, "cache disabled")
+        id = canon(id)
         if (hit := cache.get(id)) is not None:
             with hit.open("rb") as fh:
                 info = flac.parse_streaminfo(fh.read(64))
@@ -208,6 +233,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
     async def audio(t: str, id: str, request: Request, tasks: BackgroundTasks, title: str | None = None,
                     artist: str | None = None, durationMs: int | None = None, isrc: str | None = None):
         auth(t)
+        id = canon(id)
         if cache is not None and (hit := cache.get(id)) is not None:
             app.state.stats["cache_hits"] += 1
             # Cache only ever holds verified FLAC; FileResponse serves Range natively.
@@ -286,7 +312,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
                                  duration_ms=body.durationMs or (known.duration_ms if known else 0),
                                  isrc=body.isrc or (known.isrc if known else None)))
         q = row["quality"]
-        out = {**row, **flac.quality_fields(q["bitDepth"], q["sampleRate"]), "bitDepth": q["bitDepth"],
+        out = {**row, "id": row["key"], **flac.quality_fields(q["bitDepth"], q["sampleRate"]), "bitDepth": q["bitDepth"],
                "sampleRate": q["sampleRate"]}
         return JSONResponse(out, headers={"Cache-Control": "private, max-age=60"})
 
@@ -323,7 +349,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
     async def library_list(t: str):
         auth(t)
         ingestor()
-        entries = [{"key": k, **{f: e[f] for f in ("digest", "quality", "source", "at", "lossy")}}
+        entries = [{"key": k, "id": k, **{f: e[f] for f in ("digest", "quality", "source", "at", "lossy")}}
                    for k, e in sorted(library.all().items())]
         return {"entries": entries}
 

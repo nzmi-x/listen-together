@@ -48,7 +48,9 @@ class Track:
     also: tuple[str, ...] = ()  # keys of the same song on other providers (aggregate search only)
 
     def to_json(self) -> dict:
-        return {"key": self.key, "provider": self.provider, "id": self.id, "title": self.title,
+        # `id` is the composite key too: a bare provider id is ambiguous (two providers can own the same number)
+        # and a client that streams by `id` must never be handed one.
+        return {"key": self.key, "provider": self.provider, "id": self.key, "title": self.title,
                 "artist": self.artist, "album": self.album, "durationMs": self.duration_ms,
                 "isrc": self.isrc, "cover": self.cover, "bitDepth": self.bit_depth or None,
                 "sampleRate": self.sample_rate or None, "sources": [self.key, *self.also],
@@ -424,6 +426,13 @@ class Resolver:
             self.meta.popitem(last=False)
         if self.index is not None:
             self.index.put(*tracks)
+
+    def owners(self, bare: str) -> list[str]:
+        """Every known key "<provider>:<bare>" (from searches this process saw and the persistent index)."""
+        found = {k for k in self.meta if k.partition(":")[2] == bare}
+        if self.index is not None:
+            found.update(self.index.owners(bare))
+        return sorted(found)
 
     def known(self, key: str) -> Track | None:
         return self.meta.get(key) or (self.index.get(key) if self.index is not None else None)
