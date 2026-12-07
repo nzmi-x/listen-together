@@ -18,7 +18,7 @@ class JsonStore:
     def __init__(self, path: Path | str | None = None):
         self.path = Path(path) if path else default_path()
         self.lock = threading.RLock()
-        self.data: dict = {"users": {}, "edges": {}, "invites": {}, "policies": {}}
+        self.data: dict = {"users": {}, "edges": {}, "invites": {}, "policies": {}, "rooms": {}}
         try:
             loaded = json.loads(self.path.read_text())
             if isinstance(loaded, dict):

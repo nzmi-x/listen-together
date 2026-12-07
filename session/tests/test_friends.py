@@ -97,7 +97,7 @@ def test_invite_accept_makes_friends_both_ways(world):
     fa, fb = world.friends(a), world.friends(b)
     assert set(fa) == {b["userId"]} and set(fb) == {a["userId"]}
     row = fa[b["userId"]]
-    assert set(row) == {"userId", "name", "online", "policy", "listening"}
+    assert set(row) == {"userId", "name", "online", "policy", "listening", "room"}
     assert row["name"] == "Bob" and row["online"] is False and row["policy"] == "ask" and row["listening"] is None
 
 
@@ -177,7 +177,7 @@ def test_friends_lists_every_other_registered_user_with_default_ask_and_never_th
     me, ann, bob = world.user("Me"), world.user("Ann"), world.user("Bob")
     rows = world.c.get("/friends", headers=me["h"]).json()["friends"]
     assert {r["userId"] for r in rows} == {ann["userId"], bob["userId"]} and me["userId"] not in {r["userId"] for r in rows}
-    assert all(set(r) == {"userId", "name", "online", "policy", "listening"} for r in rows)
+    assert all(set(r) == {"userId", "name", "online", "policy", "listening", "room"} for r in rows)
     assert all(r["policy"] == "ask" and r["online"] is False and r["listening"] is None for r in rows)
     assert {r["userId"] for r in world.c.get("/friends", headers=ann["h"]).json()["friends"]} == {me["userId"], bob["userId"]}
     assert world.c.get("/friends").status_code == 401                # still needs a registered identity

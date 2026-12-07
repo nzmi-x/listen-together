@@ -261,6 +261,7 @@ class Error(_M):
 
 # ---- friends / knock (Phase 6) ----------------------------------------------------
 Policy = Literal["always", "ask", "never"]
+RoomPolicy = Literal["public", "ask", "private"]  # a user's own room: visibility + default entry rule
 
 
 class UserRef(_M):
