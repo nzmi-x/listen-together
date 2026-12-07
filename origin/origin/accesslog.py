@@ -76,4 +76,4 @@ class AudioLog:
             if short or (disconnected and st["status"] and not head and st["bytes"] != st["length"]) or outcome != "ok":
                 log.info("audio DROPPED rid=%s key=%s range=%s sent=%d of %s (%s)", rid, key, rng, st["bytes"],
                          st["length"] if st["length"] is not None else "?",
-                         "client disconnected" if disconnected or short else outcome)
+                         outcome if outcome != "ok" else "client disconnected")
