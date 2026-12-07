@@ -136,7 +136,7 @@ def test_bot_state_reaches_every_member_inside_state_and_non_hosts_see_it(env):
             for ws in (h, g):
                 s = next_state(ws)
                 assert s["bot"] == bot(connected=True, following=True, volume=55, muted=True, room=code)
-                assert s["you"] in ("h", "g")
+                assert s["you"] in {m["id"] for m in s["members"]}
             late = fresh_state(g)                                       # a fresh hello sees it too
             assert late["bot"]["volume"] == 55
         for ws in (h, g):                                                # socket closed: disconnected, settings kept
@@ -203,7 +203,7 @@ def test_renderer_gets_room_events_answers_ping_and_hello_and_is_not_a_member(en
         with bot_ws(c, code) as b:
             b.send_json({"type": "hello"})
             s = drain_until(b, "state")
-            assert [m["id"] for m in s["members"]] == ["h"] and s["bot"]["connected"] is False
+            assert [m["id"] for m in s["members"]] == [s["hostId"]] and s["bot"]["connected"] is False
             b.send_json({"type": "ping", "t0": 5})
             assert drain_until(b, "pong")["t0"] == 5
             h.send_json({"type": "queue.add", "tracks": [{"key": "mono:1", "durationMs": 9000}]})

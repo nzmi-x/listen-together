@@ -73,7 +73,8 @@ def test_queue_add_remove_and_index_tracking():
     r = room(n=4)
     r.apply({"type": "play", "index": 2}, 0, "a")
     ev = r.apply({"type": "queue.remove", "index": 0}, 10, "a")  # before current
-    assert r.index == 1 and r.queue[1].key == "mono:2" and kinds(ev) == ["queue"]
+    assert r.index == 1 and r.queue[1].key == "mono:2"
+    assert kinds(ev) == ["queue", "state"] and ev[0][1]["index"] == 1 and ev[1][1]["index"] == 1  # index travels with it
     ev = r.apply({"type": "queue.remove", "index": 1}, 20, "a")  # current: next one takes over
     assert kinds(ev) == ["queue", "track"] and r.queue[r.index].key == "mono:3" and r.playing
     r.apply({"type": "queue.remove", "index": 1}, 30, "a")  # current & last
@@ -248,3 +249,33 @@ def test_rejected_key_is_logged_truncated(caplog):
         r.apply({"type": "queue.add", "tracks": [{"key": "bad key " + "x" * 100}]}, 0, "a")
     msg = next(m for m in caplog.messages if "bad key" in m)
     assert "bad key xxxx" in msg and "x" * 60 not in msg and "room=X" in msg
+
+
+def test_remove_below_the_current_track_broadcasts_state_with_the_new_index():
+    r = room(n=3)
+    r.apply({"type": "play", "index": 1}, 0, "a")
+    ev = r.apply({"type": "queue.remove", "index": 0}, 5, "a")
+    assert kinds(ev) == ["queue", "state"]
+    assert ev[0][1]["index"] == 0 and ev[1][1]["index"] == 0 and r.queue[r.index].key == "mono:1"
+    assert [t["key"] for t in ev[1][1]["queue"]] == ["mono:1", "mono:2"] and all(e[0] == "all" for e in ev)
+
+
+def test_remove_above_the_current_track_keeps_the_index_and_still_reports_it():
+    r = room(n=3)
+    r.apply({"type": "play", "index": 0}, 0, "a")
+    ev = r.apply({"type": "queue.remove", "index": 2}, 5, "a")
+    assert kinds(ev) == ["queue"] and ev[0][1]["index"] == 0
+
+
+def test_removing_the_last_current_track_reports_the_clamped_index_in_a_state():
+    r = room(n=3)
+    r.apply({"type": "play", "index": 2}, 0, "a")
+    ev = r.apply({"type": "queue.remove", "index": 2}, 5, "a")
+    assert r.index == 1 and kinds(ev)[0] == "queue" and kinds(ev)[-1] == "state" and ev[-1][1]["index"] == 1
+
+
+def test_queue_add_carries_the_current_index():
+    r = room(n=2)
+    r.apply({"type": "play", "index": 1}, 0, "a")
+    ev = r.apply({"type": "queue.add", "tracks": [T(9)]}, 5, "a")
+    assert ev[0][1]["type"] == "queue" and ev[0][1]["index"] == 1

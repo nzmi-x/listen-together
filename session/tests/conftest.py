@@ -46,6 +46,11 @@ class World:
             pass
         return next(iter(self.app.state.registry.rooms))
 
+    def join(self, user, code, extra=""):
+        """Join an existing room as `user`, admitted (as if the host had let them in)."""
+        self.app.state.knocks.grant(code, user["userId"], self.clock())
+        return self.c.websocket_connect(f"/ws?room={code}&user={user['userId']}&token={user['deviceToken']}{extra}")
+
     def lobby(self, user):
         return self.c.websocket_connect(f"/ws?user={user['userId']}&token={user['deviceToken']}")
 

@@ -104,52 +104,95 @@ def test_two_clients_see_same_state_and_host_control(env):
         assert drain_until(g, "pong") == {"type": "pong", "t0": 5.5, "serverTime": clock.t}
 
 
-def test_reconnect_returns_identical_timeline_and_host_survives(env):
+def test_reconnect_with_the_seat_returns_identical_timeline_and_the_same_member(env):
     c, clock, _ = env
     code = new_room(c)
-    with c.websocket_connect(f"/ws?room={code}&name=Host&client=host1") as h:
-        with c.websocket_connect(f"/ws?room={code}&name=Guest&client=g1"):  # keeps the room occupied
+    with c.websocket_connect(f"/ws?room={code}&name=Host") as h:
+        first = h.receive_json()
+        seat = first["seat"]
+        with c.websocket_connect(f"/ws?room={code}&name=Guest") as g:  # keeps the room occupied
+            gid = g.receive_json()["you"]
             h.send_json({"type": "queue.add", "tracks": [T]})
             h.send_json({"type": "play", "index": 0})
             h.send_json({"type": "seek", "positionMs": 12_000})
             before = fresh_state(h)
             h.close()
             clock.t += 30_000
-            with c.websocket_connect(f"/ws?room={code}&name=Host&client=host1") as h2:
+            with c.websocket_connect(f"/ws?room={code}&name=Host&seat={seat}") as h2:
+                again = h2.receive_json()
                 after = fresh_state(h2)
     assert before["playing"] is True
     for k in ("queue", "index", "playing", "positionMs", "at"):
         assert before[k] == after[k]
-    assert after["hostId"] == "g1" and after["you"] == "host1"  # host moved on while away
+    assert after["hostId"] == gid and after["you"] == first["you"]  # same member id; host moved on while away
+    assert again["seat"] == seat
     assert after["serverTime"] == before["serverTime"] + 30_000
 
 
-def test_same_client_reconnect_keeps_seat_and_host(env):
+def test_same_seat_reconnect_replaces_the_old_socket(env):
     c, _, _ = env
     code = new_room(c)
-    with c.websocket_connect(f"/ws?room={code}&name=Host&client=h") as old:
-        with c.websocket_connect(f"/ws?room={code}&name=Host&client=h") as new:  # replaces old socket
-            new.send_json({"type": "hello"})
-            s = drain_until(new, "state")
-            assert s["hostId"] == "h" and len(s["members"]) == 1
+    with c.websocket_connect(f"/ws?room={code}&name=Host") as old:
+        first = old.receive_json()
+        with c.websocket_connect(f"/ws?room={code}&name=Host&seat={first['seat']}") as new:  # replaces old socket
+            s = new.receive_json()
+            assert s["hostId"] == first["hostId"] == s["you"] and len(s["members"]) == 1
             new.send_json({"type": "queue.add", "tracks": [T]})
             assert drain_until(new, "queue")
+            with pytest.raises(Exception) as e:
+                old.receive_json()                       # the old socket was closed with 4000
+            assert getattr(e.value, "code", None) == 4000
+
+
+def test_a_stranger_cannot_take_a_seat_by_naming_it(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=Host&client=h") as h:
+        first = h.receive_json()
+        for url in (f"client={first['you']}",           # the public member id from a broadcast
+                    "client=h",                          # the legacy client id (anonymous: no proof of who you are)
+                    f"seat=s_wrong&client={first['you']}"):
+            with pytest.raises(Exception) as e:
+                with c.websocket_connect(f"/ws?room={code}&name=G&{url}") as g:
+                    g.receive_json()
+            assert getattr(e.value, "code", None) == 4403, url
+        h.send_json({"type": "ping", "t0": 1})
+        assert drain_until(h, "pong")                    # the host was never replaced
+
+
+def test_seat_is_private_to_its_owner_and_never_broadcast(env):
+    c, _, _ = env
+    code = new_room(c)
+    with c.websocket_connect(f"/ws?room={code}&name=A") as a:
+        sa = a.receive_json()
+        with c.websocket_connect(f"/ws?room={code}&name=B") as b:
+            sb = b.receive_json()
+            ja = a.receive_json()                         # A's state about B joining
+            frames = [sa, sb, ja, fresh_state(a), fresh_state(b)]
+    secrets_ = {sa["seat"], sb["seat"]}
+    assert sa["seat"].startswith("s_") and sb["seat"] != sa["seat"] and "seat" not in ja
+    for f in (ja, frames[3], frames[4]):
+        assert not secrets_ & set(str(f).replace("'", " ").split())
+        assert "seat" not in f
+    for f in frames:
+        assert f["you"].startswith("m_") and all(m["id"].startswith("m_") for m in f["members"])
+        assert f["hostId"].startswith("m_")
 
 
 def test_empty_room_freezes_timeline_and_keeps_queue(env):
     c, clock, _ = env
     code = new_room(c)
-    with c.websocket_connect(f"/ws?room={code}&client=h") as h:
+    with c.websocket_connect(f"/ws?room={code}") as h:
         h.send_json({"type": "queue.add", "tracks": [T]})
         h.send_json({"type": "play", "index": 0})
         h.send_json({"type": "hello"})
         drain_until(h, "state")
         clock.t += 5_000
     clock.t += 60_000
-    with c.websocket_connect(f"/ws?room={code}&client=h") as h2:
+    with c.websocket_connect(f"/ws?room={code}") as h2:
         h2.send_json({"type": "hello"})
         s = drain_until(h2, "state")
-    assert s["playing"] is False and s["positionMs"] == 5_000 and len(s["queue"]) == 1 and s["hostId"] == "h"
+    assert s["playing"] is False and s["positionMs"] == 5_000 and len(s["queue"]) == 1 and s["hostId"] == s["you"]
 
 
 def test_host_leaves_and_earliest_member_is_promoted(env):
@@ -225,8 +268,9 @@ def test_exact_event_sequence_for_one_socket_and_a_joiner(env):
             b.send_json({"type": "hello"})                 # well-behaved hello: still no second state
             assert until_pong(b) == []
             assert until_pong(a) == []                     # hello did not echo to the first client
+            assert "seat" in sb and "seat" not in ja                  # the credential goes to its owner only
             assert {k: v for k, v in ja.items() if k not in ("you", "serverTime")} == \
-                {k: v for k, v in sb.items() if k not in ("you", "serverTime")}
+                {k: v for k, v in sb.items() if k not in ("you", "serverTime", "seat")}
             b.send_json({"type": "hello"})                 # a later hello is a refresh: the same snapshot again
             again = drain_until(b, "state")
             assert names(again) == ["Ann", "Bob"] and again["you"] == sb["you"]
@@ -340,17 +384,19 @@ def test_rename_via_hello_updates_host_name_for_everyone(env):
 def test_a_join_sends_exactly_one_state_to_the_joiner_and_one_to_each_existing_member(env):
     c, _, _ = env
     code = new_room(c)
-    with c.websocket_connect(f"/ws?room={code}&name=A&client=a") as a, \
-         c.websocket_connect(f"/ws?room={code}&name=B&client=b") as b:
+    with c.websocket_connect(f"/ws?room={code}&name=A") as a, c.websocket_connect(f"/ws?room={code}&name=B") as b:
         until_pong(a), until_pong(b)                             # drain the earlier joins' states
-        with c.websocket_connect(f"/ws?room={code}&name=C&client=cc") as cc:
-            for ws, me in ((a, "a"), (b, "b")):
+        with c.websocket_connect(f"/ws?room={code}&name=C") as cc:
+            for ws, who in ((a, "A"), (b, "B")):
                 got = until_pong(ws)
                 states = [m for m in got if m["type"] == "state"]
-                assert [m["type"] for m in got] == ["state"] and states[0]["you"] == me
-                assert names(states[0]) == ["A", "B", "C"]
+                assert [m["type"] for m in got] == ["state"] and names(states[0]) == ["A", "B", "C"]
+                assert states[0]["you"] == next(m["id"] for m in states[0]["members"] if m["name"] == who)
+                assert "seat" not in states[0]
             got = until_pong(cc)
-            assert [m["type"] for m in got] == ["state"] and got[0]["you"] == "cc" and names(got[0]) == ["A", "B", "C"]
+            assert [m["type"] for m in got] == ["state"] and names(got[0]) == ["A", "B", "C"]
+            assert got[0]["you"] == next(m["id"] for m in got[0]["members"] if m["name"] == "C")
+            assert got[0]["seat"].startswith("s_")
 
 
 # ---- rejections are logged (and never log the credential) ---------------------------------------------------------------

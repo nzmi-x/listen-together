@@ -219,7 +219,9 @@ class State(_M):
     serverTime: int
     hostId: str | None
     members: list[Member]
-    you: str | None = None  # the receiver's own member id
+    you: str | None = None  # the receiver's own member id (opaque, server-assigned: "m_<hex>")
+    # `seat` (the reconnect credential, "s_<token>") is added by the dispatcher to the joining member's own first
+    # state only; it is never part of a broadcast. Present it as `seat=` on the next /ws to keep the member and host.
     name: str | None = None      # room label: display name of whoever opened the room
     hostName: str | None = None  # display name of the current host
     bot: BotInfo | None = None   # renderer state; null until a bot has ever attached to this room
@@ -242,6 +244,7 @@ class Timeline(_M):
 class Queue(_M):
     type: Literal["queue"] = "queue"
     queue: list[TrackRef]
+    index: int | None = None  # the room's current index AFTER this change: clients take it from here
 
 
 class Pong(_M):

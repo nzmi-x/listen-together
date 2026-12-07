@@ -8,7 +8,6 @@ import logging
 import os
 import secrets
 import time
-import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 
@@ -38,6 +37,7 @@ CODE_LEN = 6
 EMPTY_TTL_MS = 10 * 60 * 1000  # empty rooms (queue intact) linger so people can come back
 MAX_FRAME_BYTES = 64 * 1024
 MAX_ROOMS = 1000
+SEAT_TTL_MS = 30 * 60 * 1000  # a left seat's reconnect credential stays valid this long
 
 
 def now_ms() -> int:
@@ -54,10 +54,26 @@ class Registry:
         self.bot_global: dict | None = None  # the lobby bot's own state; None until one ever attached
         self.empty_since: dict[str, int] = {}
         self.member_user: dict[tuple[str, str], str] = {}  # (room code, member id) -> userId
+        # Seats: the member id is server-assigned and public ("m_<hex>"); the reconnect credential is a separate
+        # secret ("s_<token>") that only its owner ever receives.
+        self.seats: dict[tuple[str, str], dict] = {}       # (room code, secret) -> {mid, uid, exp|None}
+        self.mid_seat: dict[tuple[str, str], str] = {}     # (room code, member id) -> secret
+        self.client_mid: dict[tuple[str, str], str] = {}   # (room code, legacy client=) -> member id
+        self.owners: dict[str, str] = {}                   # room code -> the user who owns it (first user host)
 
     def owner_of(self, room: Room) -> str | None:
         """The user behind the room's current host (None for an anonymous host)."""
         return self.member_user.get((room.code, room.host_id)) if room.host_id else None
+
+    def room_owner(self, room: Room) -> str | None:
+        """Who admits people: the current host's user, else the user who first hosted the room."""
+        return self.owner_of(room) or self.owners.get(room.code)
+
+    def seat(self, code: str, secret: str | None) -> dict | None:
+        rec = self.seats.get((code, secret)) if secret else None
+        if rec is None or (rec["exp"] is not None and rec["exp"] <= self.clock()):
+            return None
+        return rec
 
     def rooms_of(self, uid: str) -> list[str]:
         return [c for (c, _m), u in self.member_user.items() if u == uid]
@@ -71,7 +87,14 @@ class Registry:
                 self.bots.pop(code, None)
                 for k in [k for k in self.member_user if k[0] == code]:
                     del self.member_user[k]
+                for d in (self.seats, self.mid_seat, self.client_mid):
+                    for k in [k for k in d if k[0] == code]:
+                        del d[k]
+                self.owners.pop(code, None)
                 del self.empty_since[code]
+        for k in [k for k, v in self.seats.items() if v["exp"] is not None and v["exp"] <= now]:
+            self.mid_seat.pop((k[0], self.seats[k]["mid"]), None)
+            del self.seats[k]
 
     def create(self) -> Room:
         self._reap()
@@ -109,7 +132,7 @@ async def _send(ws: WebSocket, msg: dict) -> None:
         pass
 
 
-async def _dispatch(reg: Registry, room: Room, sender: str, events: list) -> None:
+async def _dispatch(reg: Registry, room: Room, sender: str, events: list, seats: dict | None = None) -> None:
     """Targets: sender | others (every member but the sender, plus the bot) | members (humans only) |
     bot (the lobby bot if connected, else the room's renderer; only commands) | all (every member and the room's bot)."""
     conns = reg.conns[room.code]
@@ -130,6 +153,8 @@ async def _dispatch(reg: Registry, room: Room, sender: str, events: list) -> Non
         for i in ids:
             if i in conns:
                 out = {**msg, "you": i} if msg.get("type") == "state" else msg
+                if seats and i in seats and msg.get("type") == "state":
+                    out = {**out, "seat": seats[i]}  # the reconnect credential: to its owner only, never broadcast
                 await _send(conns[i], out)
         if target == "bot" and reg.lobby is not None:
             # commands go to the lobby bot, which serves every room, so say which room asked
@@ -287,11 +312,18 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
 
     # ---- knock / admit ----------------------------------------------------------
     async def to_user(uid: str, msg: dict) -> None:
+        """Deliver to the user's lobby sockets (the documented place for knockResult) and, for one more release,
+        to their room sockets too. A result nobody was connected to receive waits for the next lobby socket."""
+        delivered = False
         for (code, mid), u in list(reg.member_user.items()):
             if u == uid and (ws := reg.conns.get(code, {}).get(mid)) is not None:
                 await _send(ws, msg)
+                delivered = True
         for ws in list(lobby.get(uid, {}).values()):
             await _send(ws, msg)
+            delivered = True
+        if not delivered and msg.get("type") == "knockResult":
+            knocks.stash(uid, msg, clock())
 
     lobby: dict[str, dict[int, WebSocket]] = {}  # userId -> room-less sockets
 
@@ -301,7 +333,7 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         if room is None:
             raise HTTPException(404, "unknown room")
         now = clock()
-        host = reg.owner_of(room)
+        host = reg.room_owner(room)
         if not knocks.allow((me, host or f"room:{room.code}"), now):
             raise HTTPException(429, "too many knocks", headers={"Retry-After": "60"})
         if host == me:
@@ -315,7 +347,7 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             return {"status": "admitted", "token": knocks.issue(room.code, me, host, now)}
         if knocks.add_pending(room.code, me, host, now):  # "ask": prompt the host once
             u = identity.get(me)
-            hws = reg.conns[room.code].get(room.host_id)
+            hws = reg.conns[room.code].get(room.host_id) if reg.owner_of(room) == host else None
             if hws is not None:
                 await _send(hws, p.Knock(from_=p.UserRef(**u)).model_dump(by_alias=True))
         return {"status": "pending", "token": None}
@@ -327,6 +359,7 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             raise HTTPException(404, "unknown room")
         if not knocks.consume(body.token, room.code, me, clock()):
             raise HTTPException(403, "invalid, expired or already used token")
+        knocks.grant(room.code, me, clock())  # the user's next room socket is let in, once
         return room.snapshot(clock())
 
     async def answer_knock(r: Room, host_mid: str, msg: p.KnockAnswer) -> list[dict]:
@@ -359,13 +392,20 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket, room: str | None = None, name: str = "guest",
                           client: str | None = None, user: str | None = None, token: str | None = None,
-                          renderer: str | None = None, key: str | None = None):
-        """`room=CODE` joins an existing room, `room=new` creates one. `client=<stable id>` lets a
-        reconnect keep its seat and host role.
+                          renderer: str | None = None, key: str | None = None, seat: str | None = None,
+                          admit: str | None = None):
+        """`room=CODE` joins an existing room, `room=new` creates one.
+
+        The server assigns the member id (public, opaque `m_<hex>`) and returns the reconnect credential as `seat`
+        in that member's own first `state`; present it as `seat=` to keep the member and host role. A room with an
+        owner (a registered user is, or was, its host) lets a socket in only with `admit=<knock token>`, an /admit
+        grant, the owner's own uid, or a live `seat=` of that user; otherwise it closes 4403 "admission required".
+        `client=<id>` is the legacy way to name a seat: it only works for the same proven user, else 4403 "seat taken".
 
         `user=<userId>` maps the socket to a user for presence and knocks. It must be proven with the
         device token (X-Device-Token header or `token=` query); a bad or missing proof closes with 4401.
-        With `user` and no `room` the socket is a lobby socket: presence + knockResult only."""
+        With `user` and no `room` the socket is a lobby socket: presence + knockResult only. The lobby socket is where a
+        knocker waits for `knockResult` (it is also still sent to room sockets, for one more release)."""
         await ws.accept()
         if renderer is not None:
             await _renderer(ws, room, renderer, key)
@@ -393,11 +433,41 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         if r is None:
             await _reject(ws, 4404, "unknown room", room=_tag(room), user=_tag(user), authed=bool(uid))
             return
-        mid = (client or "")[:64] or uuid.uuid4().hex[:12]
-        log.info("open room=%s mid=%s user=%s ua=%r", r.code, mid[:12], bool(uid),
+        now = clock()
+        client_id = (client or "")[:64] or None
+        rec = reg.seat(r.code, seat)  # a live reconnect credential for this room
+        claimed = None                # the existing member this socket says it is
+        if rec is not None:
+            claimed = rec["mid"]
+        elif client_id:
+            cand = reg.client_mid.get((r.code, client_id)) or client_id
+            claimed = cand if r.has_member(cand) else None
+        if rec is not None and rec["uid"] is not None and rec["uid"] != uid:
+            claimed, why = "?", "seat belongs to another user"
+        elif rec is None and claimed is not None and (reg.member_user.get((r.code, claimed)) is None
+                                                      or reg.member_user.get((r.code, claimed)) != uid):
+            why = "seat is held by another member"
+        else:
+            why = ""
+        if why:
+            await _reject(ws, 4403, "seat taken", room=r.code, user=_tag(user), authed=bool(uid), why=repr(why))
+            return
+        owner = reg.room_owner(r)
+        if owner is not None:
+            own = uid is not None and uid in (owner, reg.owners.get(r.code))
+            ok = own or (rec is not None and uid is not None) or (claimed is not None and uid is not None)
+            if not ok and uid is not None:
+                ok = bool(admit and knocks.consume(admit, r.code, uid, now)) or knocks.take_grant(r.code, uid, now)
+            if not ok:
+                await _reject(ws, 4403, "admission required", room=r.code, user=_tag(user), authed=bool(uid),
+                              admit_present=bool(admit))
+                return
+        mid = claimed or "m_" + secrets.token_hex(6)
+        secret = (rec and seat) or reg.mid_seat.get((r.code, mid)) or "s_" + secrets.token_urlsafe(18)
+        log.info("open room=%s mid=%s user=%s ua=%r", r.code, mid, bool(uid),
                  (ws.headers.get("user-agent") or "")[:60])
         conns = reg.conns[r.code]
-        if (old := conns.get(mid)) is not None:  # stale socket from the same client
+        if (old := conns.get(mid)) is not None:  # stale socket of the same seat
             conns[mid] = ws
             try:
                 await old.close(code=4000, reason="replaced by newer connection")
@@ -406,6 +476,10 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         else:
             conns[mid] = ws
         reg.empty_since.pop(r.code, None)
+        reg.seats[(r.code, secret)] = {"mid": mid, "uid": uid if uid else (rec or {}).get("uid"), "exp": None}
+        reg.mid_seat[(r.code, mid)] = secret
+        if client_id:
+            reg.client_mid[(r.code, client_id)] = mid
 
         events = r.apply({"type": "join", "name": name}, clock(), mid)
         if events and events[0][1].get("type") == "error":  # room_full
@@ -416,9 +490,11 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
         if uid:
             reg.member_user[(r.code, mid)] = uid
             presence.register(uid, sid, clock())
-        log.info("joined room=%s mid=%s members=%d events=%s", r.code, mid[:8], len(r.members),
+            if r.host_id == mid and r.code not in reg.owners:
+                reg.owners[r.code] = uid  # the first user to host owns the room, even after they drop
+        log.info("joined room=%s mid=%s members=%d events=%s", r.code, mid, len(r.members),
                  [e[1].get("type") for e in events])
-        await _dispatch(reg, r, mid, events)
+        await _dispatch(reg, r, mid, events, seats={mid: secret})
         try:
             while True:
                 raw = await ws.receive_text()
@@ -458,6 +534,10 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
             if conns.get(mid) is ws:  # a replaced socket must not evict the new one
                 del conns[mid]
                 reg.member_user.pop((r.code, mid), None)
+                if (live := reg.seats.get((r.code, secret))) is not None:  # the credential outlives the socket a while
+                    live["exp"] = clock() + SEAT_TTL_MS
+                if client_id and reg.client_mid.get((r.code, client_id)) == mid:
+                    del reg.client_mid[(r.code, client_id)]
                 await asyncio.shield(_dispatch(reg, r, mid, r.apply({"type": "leave"}, clock(), mid)))  # see _renderer
                 if not r.members:
                     reg.empty_since[r.code] = clock()
@@ -603,6 +683,8 @@ def create_app(clock: Callable[[], int] = now_ms, users_path=None, bot_key: str 
     async def _lobby(ws: WebSocket, uid: str, sid: int) -> None:
         lobby.setdefault(uid, {})[sid] = ws
         presence.register(uid, sid, clock())
+        for pending in knocks.drain(uid, clock()):  # an answer that arrived before this socket opened
+            await _send(ws, pending)
         try:
             while True:
                 try:

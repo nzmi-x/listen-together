@@ -155,7 +155,7 @@ class Room:
             if len(self.queue) + len(m.tracks) > MAX_QUEUE:
                 return [self._err("queue_full", f"queue is limited to {MAX_QUEUE} tracks")]
             self.queue.extend(m.tracks)
-            return [("all", p.Queue(queue=self.queue).model_dump())]
+            return [("all", p.Queue(queue=self.queue, index=self.index).model_dump())]
         if t == "queue.remove":
             return self._remove(m.index, now_ms)
         if t == "play":
@@ -293,21 +293,25 @@ class Room:
         if not 0 <= index < len(self.queue):
             return [self._err("bad_index", "index out of range")]
         del self.queue[index]
-        out: list[Event] = [("all", p.Queue(queue=self.queue).model_dump())]
+        before = self.index
+        extra: list[Event] = []
         if index < self.index:
             self.index -= 1
         elif index == self.index:  # removed the current track
             moved = self.playing or self.anchor_pos_ms != 0  # does anyone's timeline change?
             if self.index < len(self.queue):
                 if self.playing:
-                    out.append(self._start(self.index, now_ms))
+                    extra.append(self._start(self.index, now_ms))
                 else:
                     self.anchor_pos_ms, self.anchor_at_ms = 0, now_ms
                     if moved:
-                        out.append(self._timeline())
+                        extra.append(self._timeline())
             else:
                 self.index = max(len(self.queue) - 1, 0)
                 self._stop(now_ms)
                 if moved:
-                    out.append(self._timeline())
+                    extra.append(self._timeline())
+        out: list[Event] = [("all", p.Queue(queue=self.queue, index=self.index).model_dump()), *extra]
+        if self.index != before:  # the current index moved: one authoritative state so no phone keeps the old one
+            out.append(self._state_to_all(now_ms))
         return out

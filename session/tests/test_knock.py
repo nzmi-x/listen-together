@@ -204,8 +204,7 @@ def test_knock_result_reaches_guest_sockets_in_a_room_too(world):
 def test_only_host_can_answer_knocks(world):
     host, guest, ctx, ws, code = ask_world(world)
     other = world.user("Other")
-    with ctx, world.c.websocket_connect(
-            f"/ws?room={code}&user={other['userId']}&token={other['deviceToken']}") as o:
+    with ctx, world.join(other, code) as o:
         world.knock(guest, code)
         drain(ws, "knock")
         o.send_json({"type": "knockAnswer", "to": guest["userId"], "allow": True, "once": True})
@@ -383,7 +382,7 @@ def test_listening_follows_the_room_owners_policy_for_the_viewer(world):
     owner, friend, viewer = world.user("Owner"), world.user("Friend"), world.user("Viewer")
     world.policy(owner, viewer, "never")                      # the owner does not want the viewer to see their room
     ctx, ws, code = setup_room(world, owner)
-    with ctx, world.c.websocket_connect(f"/ws?room={code}&user={friend['userId']}&token={friend['deviceToken']}"):
+    with ctx, world.join(friend, code):
         r = world.c.get("/friends", headers=viewer["h"])
         row = next(x for x in r.json()["friends"] if x["userId"] == friend["userId"])
         assert row["online"] is True and row["listening"] is None and code not in r.text

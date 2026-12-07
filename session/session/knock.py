@@ -6,6 +6,8 @@ from collections import deque
 
 KNOCK_TTL_MS = 60_000   # a pending knock the host must answer within this long
 TOKEN_TTL_MS = 60_000   # admit token lifetime
+GRANT_TTL_MS = 60_000   # an /admit grant waits this long for the user's room socket
+RESULT_TTL_MS = 60_000  # a knockResult nobody was connected to receive waits for the lobby socket
 RATE_LIMIT = 5
 RATE_WINDOW_MS = 60_000
 
@@ -15,6 +17,8 @@ class Knocks:
         self.pending: dict[tuple[str, str], dict] = {}  # (room code, knocker) -> {host, at}
         self.tokens: dict[str, dict] = {}               # token -> {code, user, host, exp}
         self.hits: dict[tuple[str, str], deque[int]] = {}
+        self.grants: dict[tuple[str, str], int] = {}    # (room code, user) -> expiry: admitted, socket not yet opened
+        self.results: dict[str, list[tuple[int, dict]]] = {}  # user -> undelivered (expiry, knockResult)
 
     def allow(self, key: tuple[str, str], now: int) -> bool:
         """Sliding-window limiter; every attempt counts, including denied ones."""
@@ -55,6 +59,24 @@ class Knocks:
             return False
         del self.tokens[token]
         return True
+
+    def grant(self, code: str, user: str, now: int) -> None:
+        """Remember that `user` was admitted to `code`: their next room socket is let in (once)."""
+        for k in [k for k, exp in self.grants.items() if exp <= now]:
+            del self.grants[k]
+        self.grants[(code, user)] = now + GRANT_TTL_MS
+
+    def take_grant(self, code: str, user: str, now: int) -> bool:
+        exp = self.grants.pop((code, user), 0)
+        return exp > now
+
+    def stash(self, user: str, msg: dict, now: int) -> None:
+        q = [r for r in self.results.get(user, []) if r[0] > now]
+        q.append((now + RESULT_TTL_MS, msg))
+        self.results[user] = q[-5:]
+
+    def drain(self, user: str, now: int) -> list[dict]:
+        return [m for exp, m in self.results.pop(user, []) if exp > now]
 
     def purge_pair(self, a: str, b: str) -> None:
         """Friendship ended: drop any pending knock or token between the two (either direction)."""
