@@ -46,7 +46,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
 
     def http() -> httpx.AsyncClient:
         if state["client"] is None:
-            state["client"] = httpx.AsyncClient(follow_redirects=True, timeout=30)
+            state["client"] = httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(60, connect=10))
         return state["client"]
 
     def res() -> Resolver:

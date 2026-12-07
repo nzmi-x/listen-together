@@ -1,6 +1,7 @@
 """Content-addressed file cache with LRU eviction (default ceiling 20 GiB)."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -10,6 +11,7 @@ import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -17,10 +19,20 @@ from . import flac
 
 log = logging.getLogger("origin.cache")
 DEFAULT_MAX_BYTES = 20 * 1024**3
+PROBE_BYTES = 64 * 1024
 
 
 def default_root() -> Path:
     return Path.home() / ".cache" / "listen-together"
+
+
+class DownloadError(Exception):
+    """A download that did not produce a complete, verified FLAC. `kind` says why; `transient` allows a retry."""
+
+    def __init__(self, kind: str, detail: str = "", *, transient: bool = False, bytes: int = 0, ms: int = 0,
+                 host: str = ""):
+        super().__init__(f"{kind}: {detail}" if detail else kind)
+        self.kind, self.detail, self.transient, self.bytes, self.ms, self.host = kind, detail, transient, bytes, ms, host
 
 
 class Cache:
@@ -32,6 +44,9 @@ class Cache:
     def __init__(self, root: Path | None = None, max_bytes: int = DEFAULT_MAX_BYTES):
         self.root = Path(root) if root else default_root()
         self.max_bytes = max_bytes
+        # download budgets: connect, a body that stops delivering, and the whole body (83 MB took 30-215 s live)
+        self.connect_timeout, self.read_timeout, self.total_timeout = 10.0, 60.0, 900.0
+        self.retry_delay = 1.0
         self.blobs = self.root / "blobs"
         self.blobs.mkdir(parents=True, exist_ok=True)
         self._index_path = self.root / "index.json"
@@ -146,39 +161,120 @@ class Cache:
             if own:
                 await http.aclose()
 
-    async def prefetch(self, track, resolver, *, client: httpx.AsyncClient | None = None) -> Path | None:
-        """Download the full file for `track` if it is verified FLAC; return its cache path."""
-        if (hit := self.get(track.key)) is not None:
-            return hit
-        own = client is None
-        http = client or httpx.AsyncClient(follow_redirects=True, timeout=60)
+    async def fetch_flac(self, url: str, headers: dict[str, str] | None = None, *,
+                         client: httpx.AsyncClient) -> tuple[str, Path, int]:
+        """GET `url` once, require "fLaC" in the first PROBE_BYTES, then stream the rest into the blob store.
+
+        Returns (sha256 digest, blob path, bytes). Raises DownloadError with a precise kind: "timeout" (connect,
+        stalled body for `read_timeout`, or the whole body over `total_timeout`), "http", "empty", "not_flac"
+        (checked on the first 64 KiB, so a wrong format aborts immediately), "truncated" (fewer bytes than
+        announced / connection cut), "network". A partial body is always discarded."""
+        tmp = self.blobs / f".dl-{uuid.uuid4().hex}.part"
+        h, n, expect = hashlib.sha256(), 0, None
+        t0 = time.monotonic()
+        timeout = httpx.Timeout(self.read_timeout, connect=self.connect_timeout)
         try:
-            # a real Resolver verifies each provider's bytes and falls through; test doubles resolve plainly
-            strict = {"require_flac": True} if getattr(resolver, "verifier", None) is not None else {}
-            t0 = time.monotonic()
-            res = await resolver.resolve(track.key, **strict)
-            if not (await flac.verify(res.url, res.headers, client=http)).ok:
-                return None
-            h = hashlib.sha256()
-            tmp = self.blobs / f".{track.key.replace(':', '_')}.part"
-            try:
+            async with asyncio.timeout(self.total_timeout):
                 with tmp.open("wb") as fh:
-                    async with http.stream("GET", res.url, headers=res.headers) as r:
-                        r.raise_for_status()
-                        async for chunk in r.aiter_bytes(256 * 1024):
+                    async with client.stream("GET", url, headers=headers or {}, timeout=timeout) as r:
+                        if r.status_code >= 400:
+                            raise DownloadError("http", f"HTTP {r.status_code}", transient=r.status_code >= 500
+                                                or r.status_code == 429)
+                        cl = r.headers.get("content-length")
+                        expect = int(cl) if cl and cl.isdigit() and not r.headers.get("content-encoding") else None
+                        it = r.aiter_bytes(PROBE_BYTES).__aiter__()  # small chunks: the magic check sees the first 64 KiB at once
+                        head = b""
+                        verified = False
+                        while True:
+                            try:
+                                chunk = await asyncio.wait_for(it.__anext__(), self.read_timeout)
+                            except StopAsyncIteration:
+                                break
+                            except asyncio.TimeoutError:
+                                raise DownloadError("timeout", f"body stalled for {self.read_timeout:g}s",
+                                                    transient=True)
+                            n += len(chunk)  # bytes received (nothing is kept until the magic check passes)
+                            if not verified:
+                                head += chunk
+                                if len(head) < PROBE_BYTES:
+                                    continue
+                                chunk, verified = head, True
+                                self._require_flac(head)
                             h.update(chunk)
                             fh.write(chunk)
-                digest = h.hexdigest()
-                dest = self.blobs / digest
-                os.replace(tmp, dest)
-            except BaseException as e:  # incl. cancellation at shutdown: never leave a partial blob behind
-                tmp.unlink(missing_ok=True)
-                if isinstance(e, httpx.HTTPError):
-                    return None
+                        if not verified:  # whole body shorter than the probe
+                            if not head:
+                                raise DownloadError("empty", "zero bytes received", transient=True)
+                            self._require_flac(head)
+                            h.update(head)
+                            fh.write(head)
+            if expect is not None and n < expect:
+                raise DownloadError("truncated", f"got {n} of {expect} bytes", transient=True)
+            digest = h.hexdigest()
+            dest = self.blobs / digest
+            os.replace(tmp, dest)
+            return digest, dest, n
+        except DownloadError as e:
+            e.bytes, e.ms = n, int((time.monotonic() - t0) * 1000)
+            raise
+        except TimeoutError:  # asyncio.timeout: the whole body took longer than total_timeout
+            raise DownloadError("timeout", f"body not complete after {self.total_timeout:g}s ({n} bytes)",
+                                transient=True, bytes=n, ms=int((time.monotonic() - t0) * 1000))
+        except httpx.TimeoutException as e:
+            raise DownloadError("timeout", f"{type(e).__name__}", transient=True, bytes=n,
+                                ms=int((time.monotonic() - t0) * 1000))
+        except httpx.RemoteProtocolError as e:  # peer closed before the announced length
+            raise DownloadError("truncated", f"connection cut after {n} bytes ({e})", transient=True, bytes=n,
+                                ms=int((time.monotonic() - t0) * 1000))
+        except httpx.TransportError as e:
+            raise DownloadError("network", type(e).__name__, transient=True, bytes=n,
+                                ms=int((time.monotonic() - t0) * 1000))
+        finally:
+            tmp.unlink(missing_ok=True)  # after a successful replace this is a no-op
+
+    @staticmethod
+    def _require_flac(head: bytes) -> None:
+        fmt = flac.sniff(head)
+        if fmt != "flac":
+            raise DownloadError("not_flac", f"first bytes say {fmt}, not FLAC", transient=False)
+        if flac.parse_streaminfo(head) is None:
+            raise DownloadError("not_flac", "fLaC magic but no valid STREAMINFO", transient=False)
+
+    async def prefetch_checked(self, track, resolver, *, client: httpx.AsyncClient) -> Path:
+        """Resolve (provider chain, magic-checked) and download the full file; return its cache path.
+
+        Raises DownloadError (see fetch_flac) or NoProvider. One retry, with a fresh resolve, on a transient
+        failure; never on a wrong-format body."""
+        if (hit := self.get(track.key)) is not None:
+            return hit
+        strict = {"require_flac": True} if getattr(resolver, "verifier", None) is not None else {}
+        for attempt in (1, 2):
+            res = await resolver.resolve(track.key, **strict)
+            host = urlsplit(res.url).netloc
+            t0 = time.monotonic()
+            try:
+                digest, dest, n = await self.fetch_flac(res.url, res.headers, client=client)
+            except DownloadError as e:
+                e.host = host
+                log.warning("download failed key=%s provider=%s host=%s kind=%s bytes=%d ms=%d try=%d: %s", track.key,
+                            res.provider or track.provider, host, e.kind, e.bytes, e.ms, attempt, e.detail)
+                if e.transient and attempt == 1:
+                    await asyncio.sleep(self.retry_delay)
+                    continue
                 raise
-            log.info("provider=%s download key=%s bytes=%d ms=%d", res.provider or track.provider, track.key,
-                     dest.stat().st_size, (time.monotonic() - t0) * 1000)
+            log.info("provider=%s download key=%s host=%s bytes=%d ms=%d", res.provider or track.provider, track.key,
+                     host, n, int((time.monotonic() - t0) * 1000))
             return self._adopt(track.key, digest, dest)
+        raise AssertionError("unreachable")
+
+    async def prefetch(self, track, resolver, *, client: httpx.AsyncClient | None = None) -> Path | None:
+        """Download the full file for `track` if it is verified FLAC; return its cache path (None on failure)."""
+        own = client is None
+        http = client or httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(60, connect=10))
+        try:
+            return await self.prefetch_checked(track, resolver, client=http)
+        except DownloadError:
+            return None  # already logged with its reason
         finally:
             if own:
                 await http.aclose()

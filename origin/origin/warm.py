@@ -17,7 +17,8 @@ import time
 from collections import OrderedDict, deque
 from pathlib import Path
 
-from .resolver import Track
+from .cache import DownloadError
+from .resolver import NoProvider, Track
 
 log = logging.getLogger("origin.warm")
 
@@ -144,7 +145,9 @@ class Warmer:
 
     # ---- work --------------------------------------------------------------------------------------------
     async def process(self, job: dict) -> tuple[str | None, int, str]:
-        """(key, bytes, "") on success; (key|None, 0, reason) on failure; (key, 0, "cached") when already cached."""
+        """(key, bytes, "") on success; (key|None, 0, reason) on failure; (key, 0, "cached") when already cached.
+
+        A reason starting with "!" is permanent (a wrong-format body): the job is not retried."""
         t0 = time.monotonic()
         try:
             row = await self.match(job["title"], job["artist"], job.get("durationMs"), job.get("isrc"))
@@ -161,15 +164,18 @@ class Warmer:
                               album=job.get("album", ""), duration_ms=job.get("durationMs") or 0)
         self._busy.add(key)
         try:
-            path = await self.cache.prefetch(track, self._resolver(), client=self._client())
+            path = await self.cache.prefetch_checked(track, self._resolver(), client=self._client())
         except asyncio.CancelledError:
             raise
+        except DownloadError as e:
+            where = f" host={e.host}" if e.host else ""
+            return key, 0, ("" if e.transient else "!") + f"{e.kind}: {e.detail} (bytes={e.bytes} ms={e.ms}{where})"
+        except NoProvider as e:
+            return key, 0, "unresolvable: " + "; ".join(f"{t['provider']}: {t['error']}" for t in e.tried)[:300]
         except Exception as e:
-            return key, 0, f"download error: {type(e).__name__}"
+            return key, 0, f"download error: {type(e).__name__}: {str(e)[:120]}"
         finally:
             self._busy.discard(key)
-        if path is None:
-            return key, 0, "not verified lossless or download failed"
         size = path.stat().st_size
         log.info("warmed key=%s bytes=%d ms=%d", key, size, int((time.monotonic() - t0) * 1000))
         return key, size, ""
@@ -196,7 +202,9 @@ class Warmer:
             while len(self.done) > DONE_KEEP:
                 self.done.popitem(last=False)
         else:
-            job["tries"] = job.get("tries", 0) + 1
+            permanent = why.startswith("!")
+            why = why.lstrip("!")
+            job["tries"] = MAX_TRIES if permanent else job.get("tries", 0) + 1
             if job["tries"] < MAX_TRIES:
                 log.info("warm failed (try %d/%d) title=%r reason=%s", job["tries"], MAX_TRIES, job["title"], why)
                 self.pending.append(job)
