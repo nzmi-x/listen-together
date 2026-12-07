@@ -37,6 +37,8 @@ class Cache:
         # digests that eviction must never delete (the library registers its own here)
         self.protected: Callable[[], set[str]] = lambda: set()
         self._index: dict[str, str] = {}
+        for stale in self.blobs.glob(".*.part"):  # a download cut short by a crash or restart
+            stale.unlink(missing_ok=True)
         if self._index_path.exists():
             try:
                 self._index = json.loads(self._index_path.read_text())
@@ -59,6 +61,11 @@ class Cache:
                 return None
             os.utime(p, (time.time(), time.time()))
             return p
+
+    def count(self) -> int:
+        """Tracks (keys) with a cached copy."""
+        with self._lock:
+            return len(self._index)
 
     def size(self) -> int:
         return sum(p.stat().st_size for p in self.blobs.iterdir() if p.is_file() and p.suffix != ".part")
@@ -159,9 +166,11 @@ class Cache:
                 digest = h.hexdigest()
                 dest = self.blobs / digest
                 os.replace(tmp, dest)
-            except httpx.HTTPError:
+            except BaseException as e:  # incl. cancellation at shutdown: never leave a partial blob behind
                 tmp.unlink(missing_ok=True)
-                return None
+                if isinstance(e, httpx.HTTPError):
+                    return None
+                raise
             return self._adopt(track.key, digest, dest)
         finally:
             if own:

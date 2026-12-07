@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+from typing import Any
 from contextlib import asynccontextmanager
 
 import httpx
@@ -15,9 +16,14 @@ from . import flac
 from .ingest import IngestRequest, Ingestor
 from .resolver import NoProvider, Resolver, Track
 from .tracks import MatchCache
+from .warm import MAX_PER_CALL, QueueFull, Warmer
 
 _FORWARD = ("content-range", "content-length", "accept-ranges", "etag", "last-modified")
 _MIME = {"flac": "audio/flac", "mp4": "audio/mp4", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
+
+
+class WarmRequest(BaseModel):
+    tracks: list[Any] = Field(max_length=MAX_PER_CALL)  # items are validated one by one (bad ones are `rejected`)
 
 
 class MatchRequest(BaseModel):
@@ -49,13 +55,20 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
 
     @asynccontextmanager
     async def lifespan(_app):
-        yield
+        if app.state.warmer is not None:
+            app.state.warmer.start()
+        try:
+            yield
+        finally:
+            if app.state.warmer is not None:
+                await app.state.warmer.stop()
         if client is None and state["client"] is not None:
             await state["client"].aclose()
 
     app = FastAPI(title="listen-together origin", lifespan=lifespan)
     app.state.cache = cache
     app.state.library = library
+    app.state.warmer = None
     if cache is not None and library is not None:
         cache.protected = library.digests  # library copies are never LRU-evicted
     app.state.stats = {"cache_hits": 0, "cache_misses": 0}
@@ -132,6 +145,19 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
     async def stream(t: str, id: str, request: Request, title: str | None = None, artist: str | None = None,
                      durationMs: int | None = None, isrc: str | None = None):
         auth(t)
+        if cache is not None and (hit := cache.get(id)) is not None:
+            with hit.open("rb") as fh:
+                info = flac.parse_streaminfo(fh.read(64))
+            if info is not None:  # warmed or played before: point at our own copy, no upstream call
+                app.state.stats["cache_hits"] += 1
+                base = f"{request.headers.get('x-forwarded-proto') or request.url.scheme}://" \
+                       f"{request.headers.get('x-forwarded-host') or request.headers.get('host') or request.url.netloc}"
+                body = json.dumps({"url": f"{base}/addon/{t}/audio/{id}", "format": "flac",
+                                   "quality": f"{info.bit_depth}-bit/{info.sample_rate / 1000:g}kHz",
+                                   "sampleRate": info.sample_rate, "bitDepth": info.bit_depth, "headers": {},
+                                   "provider": "cache"}, separators=(",", ":")).encode()
+                return Response(b"" if request.method == "HEAD" else body, media_type="application/json",
+                                headers={"Cache-Control": "private, max-age=30", "Content-Length": str(len(body))})
         r = await resolve_or_404(id, make_hint(id, title, artist, durationMs, isrc))
         v = await verdict(id, r)
         if not v.ok:
@@ -202,15 +228,12 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             state["ingestor"] = Ingestor(res(), cache, library, http())
         return state["ingestor"]
 
-    @app.post("/addon/{t}/match")
-    async def match(t: str, body: MatchRequest):
-        """Map a track known only by metadata (e.g. a YouTube key) to a verified lossless provider key."""
-        auth(t)
-        h = MatchCache.hash(body.title, body.artist, body.durationMs, body.isrc)
+    async def match_row(title: str, artist: str, duration_ms: int | None, isrc: str | None) -> dict | None:
+        """The /match logic: cached mapping, else search + guards + stream verification. None if no match."""
+        h = MatchCache.hash(title, artist, duration_ms, isrc)
         row = state["matches"].get(h)
         if row is None:
-            found = await res().match(title=body.title, artist=body.artist, duration_ms=body.durationMs,
-                                      isrc=body.isrc)
+            found = await res().match(title=title, artist=artist, duration_ms=duration_ms, isrc=isrc)
             for cand, by, score in found[:MAX_MATCH_TRIES]:
                 try:
                     r = await res().resolve(cand.key)
@@ -223,18 +246,47 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
                        "matchedBy": by, "score": score}
                 state["matches"].put(h, row)
                 break
+        if row is not None and (known := res().known(row["key"])) is not None:
+            res().remember(known)  # make sure the matched track is in the index
+        return row
+
+    @app.post("/addon/{t}/match")
+    async def match(t: str, body: MatchRequest):
+        """Map a track known only by metadata (e.g. a YouTube key) to a verified lossless provider key."""
+        auth(t)
+        row = await match_row(body.title, body.artist, body.durationMs, body.isrc)
         if row is None:
             return JSONResponse({"error": "no match"}, status_code=404, headers={"Cache-Control": "no-store"})
-        # Record what we learned so a later bare /stream/<key> can fall back (matched key and the caller's key).
         known = res().known(row["key"])
-        if known is not None:
-            res().remember(known)
-        if body.key:
+        if body.key:  # the caller's own key is remembered too, so a later bare /stream/<key> can fall back
             kp, _, kid = body.key.partition(":")
             res().remember(Track(key=body.key, provider=kp, id=kid, title=body.title, artist=body.artist, album="",
                                  duration_ms=body.durationMs or (known.duration_ms if known else 0),
                                  isrc=body.isrc or (known.isrc if known else None)))
         return JSONResponse(row, headers={"Cache-Control": "private, max-age=60"})
+
+    if cache is not None:
+        wpath = (library.path.parent if library is not None else cache.root) / "warm.json"
+        app.state.warmer = Warmer(cache, match_row, res, http, path=wpath)
+
+    def warmer() -> Warmer:
+        if cache is None:
+            raise HTTPException(501, "cache disabled")
+        return app.state.warmer
+
+    @app.post("/addon/{t}/warm", status_code=202)
+    async def warm_request(t: str, body: WarmRequest):
+        """Queue metadata for background download. Never accepts keys or URLs."""
+        auth(t)
+        try:
+            return warmer().enqueue(body.tracks)
+        except QueueFull:
+            return JSONResponse({"error": "warm queue full"}, status_code=429, headers={"Retry-After": "300"})
+
+    @app.get("/addon/{t}/warm/status")
+    async def warm_status(t: str):
+        auth(t)
+        return warmer().status()
 
     @app.post("/addon/{t}/ingest")
     async def ingest(t: str, body: IngestRequest):
@@ -281,4 +333,8 @@ def factory() -> FastAPI:
     from .library import Library
     from .tracks import TrackIndex, default_path
     library = Library()
-    return create_app(cache=Cache(), library=library, index=TrackIndex(default_path(library.path)))
+    try:
+        gb = float(os.environ.get("LISTEN_CACHE_GB", "80"))
+    except ValueError:
+        gb = 80.0
+    return create_app(cache=Cache(max_bytes=int(gb * 1024**3)), library=library, index=TrackIndex(default_path(library.path)))
