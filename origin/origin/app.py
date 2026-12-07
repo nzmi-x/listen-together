@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from . import flac
+from .accesslog import AudioLog
 from .ingest import IngestRequest, Ingestor
 from .resolver import NoProvider, Resolver, Track
 from .tracks import MatchCache
@@ -69,6 +70,7 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             await state["client"].aclose()
 
     app = FastAPI(title="listen-together origin", lifespan=lifespan)
+    app.add_middleware(AudioLog)
     app.state.cache = cache
     app.state.library = library
     app.state.warmer = None
@@ -343,6 +345,13 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
 
 def factory() -> FastAPI:
     """uvicorn --factory origin.app:factory"""
+    import logging
+    root = logging.getLogger("origin")
+    if not root.handlers:  # uvicorn only configures its own loggers: give ours a handler so INFO shows in the journal
+        h = logging.StreamHandler()
+        h.setFormatter(logging.Formatter("%(levelname)s:     [%(name)s] %(message)s"))
+        root.addHandler(h)
+        root.setLevel(logging.INFO)
     from .cache import Cache
     from .library import Library
     from .tracks import TrackIndex, default_path
