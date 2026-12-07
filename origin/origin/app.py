@@ -51,7 +51,10 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
     def res() -> Resolver:
         if state["resolver"] is None:
             state["resolver"] = Resolver.default(http(), index=index)
-        return state["resolver"]
+        r = state["resolver"]
+        if getattr(r, "verifier", 1) is None:  # a real Resolver: let it check magic bytes before serving
+            r.verifier = lambda url, headers: flac.verify(url, headers, client=http())
+        return r
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -92,6 +95,8 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             raise HTTPException(404)
 
     async def verdict(key: str, r) -> flac.Verdict:
+        if hasattr(res(), "verify") and res().verifier is not None:
+            return await res().verify(r.url, r.headers)  # shared, URL-keyed memo: no second probe
         memo = state["verdicts"]
         if key not in memo:
             if len(memo) > 1024:
@@ -110,9 +115,10 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         return Track(key=key, provider=prov, id=tid, title=title[:300], artist=artist[:300], album="",
                      duration_ms=max(int(duration_ms), 0), isrc=(isrc or None))
 
-    async def resolve_or_404(key: str, hint: Track | None = None):
+    async def resolve_or_404(key: str, hint: Track | None = None, require_flac: bool = False):
+        strict = {"require_flac": True} if require_flac and getattr(res(), "verifier", None) is not None else {}
         try:
-            return await (res().resolve(key, hint=hint) if hint else res().resolve(key))
+            return await (res().resolve(key, hint=hint, **strict) if hint else res().resolve(key, **strict))
         except NoProvider:
             raise  # -> the handler below: 404 with the `tried` list
         except (KeyError, httpx.HTTPError, ValueError) as e:
@@ -158,7 +164,15 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
                                    "provider": "cache"}, separators=(",", ":")).encode()
                 return Response(b"" if request.method == "HEAD" else body, media_type="application/json",
                                 headers={"Cache-Control": "private, max-age=30", "Content-Length": str(len(body))})
-        r = await resolve_or_404(id, make_hint(id, title, artist, durationMs, isrc))
+        try:
+            r = await resolve_or_404(id, make_hint(id, title, artist, durationMs, isrc), require_flac=True)
+        except NoProvider as e:
+            bad = next((t["detected"] for t in e.tried if t.get("detected")), None)
+            if bad is None:
+                raise
+            # every provider that answered served non-FLAC bytes: say so, never label them flac
+            return JSONResponse({"error": "upstream bytes failed lossless verification", "detected": bad,
+                                 "tried": e.tried}, status_code=502, headers={"Cache-Control": "no-store"})
         v = await verdict(id, r)
         if not v.ok:
             return JSONResponse({"error": "upstream bytes failed lossless verification", "detected": v.format}, status_code=502,
@@ -236,9 +250,9 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             found = await res().match(title=title, artist=artist, duration_ms=duration_ms, isrc=isrc)
             for cand, by, score in found[:MAX_MATCH_TRIES]:
                 try:
-                    r = await res().resolve(cand.key)
+                    r = await resolve_or_404(cand.key, require_flac=True)
                     v = await verdict(cand.key, r)
-                except (NoProvider, KeyError, httpx.HTTPError, ValueError):
+                except (NoProvider, HTTPException, KeyError, httpx.HTTPError, ValueError):
                     continue
                 if not v.ok or v.info is None:
                     continue

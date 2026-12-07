@@ -64,7 +64,7 @@ async def test_primary_404_falls_back_to_the_other_provider_using_search_metadat
     got = await r.resolve("qobuz:1")
     assert (got.provider, got.key, got.url) == ("mono", "mono:m1", "http://up/mono/m1")
     assert got.headers == {"X-P": "mono"} and q.resolved == ["1"] and m.resolved == ["m1"]
-    assert m.queries[0] == "ISRC1"                                 # ISRC first, then artist + title
+    assert m.queries[:2] == ["daft punk", "ISRC1"]                 # aggregate search hit it too; then fallback: ISRC first
 
 
 async def test_fallback_works_from_a_hint_without_any_prior_search():

@@ -12,11 +12,13 @@ Monochrome:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import re
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 import httpx
@@ -39,11 +41,15 @@ class Track:
     duration_ms: int
     isrc: str | None = None
     cover: str | None = None
+    bit_depth: int = 0      # best quality the provider advertises for this row; 0 = unknown
+    sample_rate: int = 0
+    also: tuple[str, ...] = ()  # keys of the same song on other providers (aggregate search only)
 
     def to_json(self) -> dict:
         return {"key": self.key, "provider": self.provider, "id": self.id, "title": self.title,
                 "artist": self.artist, "album": self.album, "durationMs": self.duration_ms,
-                "isrc": self.isrc, "cover": self.cover}
+                "isrc": self.isrc, "cover": self.cover, "bitDepth": self.bit_depth or None,
+                "sampleRate": self.sample_rate or None, "sources": [self.key, *self.also]}
 
 
 @dataclass(frozen=True)
@@ -56,6 +62,14 @@ class Resolved:
 
 class ProviderError(Exception):
     """A provider answered but cannot serve the track (e.g. no stream URL in the reply)."""
+
+
+class NotLossless(ProviderError):
+    """The provider's bytes are not FLAC whatever it claims (e.g. an mp4 labelled flac)."""
+
+    def __init__(self, detected: str):
+        super().__init__(f"not lossless ({detected})")
+        self.detected = detected
 
 
 class NoProvider(Exception):
@@ -92,11 +106,16 @@ class ArcodProvider:
                 continue
             album = t.get("album") or {}
             title = t["title"] + (f" ({t['version']})" if t.get("version") else "")
+            try:
+                bits = int(t.get("maximum_bit_depth") or 0)
+                rate = int(float(t.get("maximum_sampling_rate") or 0) * 1000)
+            except (TypeError, ValueError):
+                bits = rate = 0
             out.append(Track(
                 key=f"qobuz:{t['id']}", provider=self.name, id=str(t["id"]), title=title,
                 artist=(t.get("performer") or {}).get("name", ""), album=album.get("title", ""),
                 duration_ms=int(t.get("duration") or 0) * 1000, isrc=t.get("isrc"),
-                cover=(album.get("image") or {}).get("large")))
+                cover=(album.get("image") or {}).get("large"), bit_depth=bits, sample_rate=rate))
         return out
 
     async def resolve(self, id: str) -> Resolved:
@@ -109,10 +128,10 @@ class ArcodProvider:
 
 
 class MonochromeProvider:
-    name = "mono"
+    """Talks to the Monochrome HiFi API directly (no add-on in between). Keys are "mono:<id>"."""
 
-    def __init__(self, client: httpx.AsyncClient, base: str = MONOCHROME):
-        self.http, self.base = client, base
+    def __init__(self, client: httpx.AsyncClient, base: str = MONOCHROME, name: str = "mono"):
+        self.http, self.base, self.name = client, base, name
 
     async def search(self, q: str) -> list[Track]:
         r = await self.http.get(f"{self.base}/search", params={"q": q, "limit": 20})
@@ -123,13 +142,81 @@ class MonochromeProvider:
                 continue
             artist = t.get("artist") or ", ".join(t.get("artistNames") or [])
             out.append(Track(
-                key=f"mono:{t['id']}", provider=self.name, id=str(t["id"]), title=t["title"], artist=artist,
+                key=f"{self.name}:{t['id']}", provider=self.name, id=str(t["id"]), title=t["title"], artist=artist,
                 album=t.get("album") or "", duration_ms=int(t.get("duration") or 0), isrc=t.get("isrc"),
                 cover=t.get("artwork")))
         return out
 
     async def resolve(self, id: str) -> Resolved:
         return Resolved(url=f"{self.base}/track/{id}", headers={})
+
+
+MONO_ADDON = "https://bitchord-monochrome-addon.onrender.com"
+_QUALITY = {"HI_RES_LOSSLESS": (24, 96000), "HI_RES": (24, 96000), "LOSSLESS": (16, 44100)}
+
+
+class MonochromeAddonProvider:
+    """The Monochrome add-on (a Stremio/BitChord-style add-on): GET /search?q= and GET /stream/<id>.
+
+      search : {tracks:[{id,title,artist,duration(seconds),isrc,artworkURL,audioQuality}]}
+      stream : {url, format, sampleRate, bitDepth, headers}   (headers must be sent with the audio request)
+    Same ids as the Monochrome API, so keys stay "mono:<id>". The first call can be slow (free-tier cold start)."""
+
+    def __init__(self, client: httpx.AsyncClient, base: str = MONO_ADDON, name: str = "mono"):
+        self.http, self.base, self.name = client, base.rstrip("/"), name
+
+    async def search(self, q: str) -> list[Track]:
+        r = await self.http.get(f"{self.base}/search", params={"q": q})
+        r.raise_for_status()
+        out = []
+        for t in r.json().get("tracks", []):
+            if t.get("format") not in (None, "flac"):
+                continue
+            bits, rate = _QUALITY.get(str(t.get("audioQuality") or ""), (0, 0))
+            out.append(Track(
+                key=f"{self.name}:{t['id']}", provider=self.name, id=str(t["id"]), title=t["title"],
+                artist=t.get("artist") or "", album=t.get("album") or "",
+                duration_ms=int(round(float(t.get("duration") or 0) * 1000)), isrc=t.get("isrc"),
+                cover=t.get("artworkURL"), bit_depth=bits, sample_rate=rate))
+        return out
+
+    async def resolve(self, id: str) -> Resolved:
+        r = await self.http.get(f"{self.base}/stream/{id}")
+        r.raise_for_status()
+        j = r.json()
+        if not j.get("url"):
+            raise ProviderError("no url in reply")
+        return Resolved(url=j["url"], headers={str(k): str(v) for k, v in (j.get("headers") or {}).items()})
+
+
+# name used in LISTEN_PROVIDERS -> factory(client). Order in the env var IS the priority.
+PROVIDER_FACTORIES = {
+    "qobuz": lambda c: ArcodProvider(c),
+    "monochrome": lambda c: MonochromeAddonProvider(c, os.environ.get("LISTEN_MONO_ADDON") or MONO_ADDON),
+    "monochrome-direct": lambda c: MonochromeProvider(c),   # alternative to "monochrome"; same "mono:" keys
+}
+DEFAULT_PROVIDERS = "qobuz,monochrome"
+
+
+def build_providers(client: httpx.AsyncClient, spec: str | None = None) -> list:
+    """Providers named in `spec` (default env LISTEN_PROVIDERS, else DEFAULT_PROVIDERS), in priority order.
+
+    Unknown names are logged and skipped; two providers never share a key prefix."""
+    spec = spec if spec is not None else os.environ.get("LISTEN_PROVIDERS", DEFAULT_PROVIDERS)
+    out: list = []
+    for name in (n.strip().lower() for n in spec.split(",")):
+        if not name:
+            continue
+        factory = PROVIDER_FACTORIES.get(name)
+        if factory is None:
+            log.warning("LISTEN_PROVIDERS: unknown provider %r ignored", name)
+            continue
+        p = factory(client)
+        if any(q.name == p.name for q in out):
+            log.warning("LISTEN_PROVIDERS: %r duplicates key prefix %r, ignored", name, p.name)
+            continue
+        out.append(p)
+    return out
 
 
 DURATION_TOLERANCE_MS = 2000
@@ -235,6 +322,52 @@ def score_match(t: Track, *, title: str, artist: str, duration_ms: int | None, i
     return "title", round(0.6 + 0.2 * closeness + (0.2 if exact else 0.1), 3)
 
 
+def primary_artist(a: str) -> str:
+    """"Daft Punk, Pharrell Williams" / "A feat. B" / "A & B" -> "daftpunk" (squashed lead artist)."""
+    lead = re.split(r",|&|;|\bfeat\b\.?|\bft\b\.?|\bx\b|\bwith\b", a.casefold())[0]
+    return re.sub(r"[^\w]", "", lead)
+
+
+def same_song(a: Track, b: Track, tol: int = DURATION_TOLERANCE_MS) -> bool:
+    """Same recording on two providers: durations within `tol`, equal core title, same lead artist (or same ISRC)."""
+    if a.duration_ms and b.duration_ms and abs(a.duration_ms - b.duration_ms) > tol:
+        return False
+    if a.isrc and b.isrc and a.isrc.upper() == b.isrc.upper():
+        return True
+    ta, tb = base_title(a.title), base_title(b.title)
+    pa, pb = primary_artist(a.artist), primary_artist(b.artist)
+    return bool(ta) and ta == tb and bool(pa) and (pa == pb or pa in pb or pb in pa)
+
+
+def merge_rows(per_provider: list[list[Track]]) -> list[Track]:
+    """Merge rows of the same song across providers (given in priority order).
+
+    The winner is the copy with the best advertised quality (bit depth, then rate); ties go to the earlier,
+    higher-priority provider. The others' keys are kept in `also`. Group order follows first appearance."""
+    groups: list[list[Track]] = []
+    for rows in per_provider:
+        for t in rows:
+            for g in groups:
+                if same_song(g[0], t):
+                    g.append(t)
+                    break
+            else:
+                groups.append([t])
+    out = []
+    for g in groups:
+        best = g[0]
+        for t in g[1:]:
+            if (t.bit_depth, t.sample_rate) > (best.bit_depth, best.sample_rate):
+                best = t
+        out.append(replace(best, also=tuple(t.key for t in g if t.key != best.key)))
+    return out
+
+
+SEARCH_TIMEOUT_S = 4.0
+SEARCH_CACHE_TTL_S = 60
+SEARCH_CACHE_MAX = 256
+VERIFY_MEMO_MAX = 1024
+
 RESOLVE_CACHE_TTL_S = 600
 META_MAX = 5000
 MAX_FALLBACK_TRIES = 3
@@ -255,12 +388,26 @@ def why(e: Exception) -> str:
     return str(e) or type(e).__name__
 
 
+def note(provider: str, e: Exception) -> dict:
+    """A `tried` entry; a non-FLAC stream also says what it really was."""
+    d = {"provider": provider, "error": why(e)}
+    if isinstance(e, NotLossless):
+        d["detected"] = e.detected
+    return d
+
+
 class Resolver:
     """Tries providers in order; first provider with results (or a working stream) wins."""
 
-    def __init__(self, providers: list[Provider], clock=time.monotonic, index=None):
-        self.providers = providers
+    def __init__(self, providers: list[Provider], clock=time.monotonic, index=None,
+                 search_timeout: float = SEARCH_TIMEOUT_S):
+        self.providers = providers  # priority order: first is tried first and wins quality ties
         self.clock = clock
+        self.search_timeout = search_timeout
+        # async (url, headers) -> flac.Verdict; set by the app. Needed for require_flac.
+        self.verifier = None
+        self._verdicts: OrderedDict[str, object] = OrderedDict()
+        self._searches: OrderedDict[str, tuple[float, list[Track]]] = OrderedDict()
         self.index = index  # optional persistent TrackIndex: key -> metadata, survives restarts
         self.meta: OrderedDict[str, Track] = OrderedDict()   # key -> metadata seen in searches / hints
         self._served: dict[str, tuple[str, str, float]] = {}  # key -> (provider, its id, when) that worked
@@ -278,62 +425,102 @@ class Resolver:
     def known(self, key: str) -> Track | None:
         return self.meta.get(key) or (self.index.get(key) if self.index is not None else None)
 
+    async def _search_one(self, p, q: str) -> list[Track]:
+        t0 = time.monotonic()
+        try:
+            rows = await asyncio.wait_for(p.search(q), self.search_timeout)
+        except asyncio.TimeoutError:
+            log.warning("provider=%s search q=%r timeout after %.1fs", p.name, q, self.search_timeout)
+            return []
+        except _FAILS as e:
+            log.warning("provider=%s search q=%r error=%s ms=%d", p.name, q, why(e), (time.monotonic() - t0) * 1000)
+            return []
+        log.info("provider=%s search q=%r %s rows=%d ms=%d", p.name, q, "hit" if rows else "miss", len(rows),
+                 (time.monotonic() - t0) * 1000)
+        return rows
+
+    async def search_all(self, q: str) -> list[list[Track]]:
+        """Every provider searched in parallel, each bounded by `search_timeout`: rows per provider, in
+        priority order (a slow or failing provider contributes []). All rows are remembered for fallback."""
+        results = await asyncio.gather(*(self._search_one(p, q) for p in self.providers))
+        for rows in results:
+            self.remember(*rows)
+        return list(results)
+
+    async def search(self, q: str) -> list[Track]:
+        """Aggregate search: all providers in parallel, same song merged (best quality wins, `also` lists the
+        other copies), result cached for SEARCH_CACHE_TTL_S per query."""
+        k = " ".join(q.casefold().split())
+        hit = self._searches.get(k)
+        if hit and self.clock() - hit[0] < SEARCH_CACHE_TTL_S:
+            return hit[1]
+        merged = merge_rows(await self.search_all(q))
+        if merged:  # an empty answer is often a transient failure: do not pin it for a minute
+            self._searches[k] = (self.clock(), merged)
+            self._searches.move_to_end(k)
+            while len(self._searches) > SEARCH_CACHE_MAX:
+                self._searches.popitem(last=False)
+        return merged
+
+    async def search_primary(self, q: str) -> list[Track]:
+        """Search only the primary provider; errors yield []."""
+        if not self.providers:
+            return []
+        rows = await self._search_one(self.providers[0], q)
+        self.remember(*rows)
+        return rows
+
     async def match(self, *, title: str, artist: str, duration_ms: int | None = None,
                     isrc: str | None = None) -> list[tuple[Track, str, float]]:
         """Candidates for a recording known only by metadata, best first: (track, "isrc"|"title", score).
 
-        Providers are searched in order (ISRC first when given); ISRC matches outrank title matches."""
+        Uses the same parallel provider search as /search, ISRC first (a title query is only made when the
+        ISRC found nothing). Ties go to the higher-priority provider, so a secondary-only song still matches."""
+        rank = {p.name: i for i, p in enumerate(self.providers)}
         out: list[tuple[Track, str, float]] = []
         seen: set[str] = set()
         queries = ([isrc] if isrc else []) + ([f"{artist} {title}".strip()] if title else [])
-        for p in self.providers:
-            for q in queries:
-                try:
-                    found = await p.search(q)
-                except _FAILS as e:
-                    log.warning("match search on %s failed: %s", p.name, why(e))
-                    continue
-                self.remember(*found)
-                for t in found:
+        for q in queries:
+            for rows in await self.search_all(q):
+                for t in rows:
                     sc = score_match(t, title=title, artist=artist, duration_ms=duration_ms, isrc=isrc)
                     if sc and t.key not in seen and sc[1] >= MATCH_MIN_SCORE:
                         seen.add(t.key)
                         out.append((t, sc[0], sc[1]))
-            if out:
-                break  # the primary provider had something plausible; do not mix in lower quality
-        return sorted(out, key=lambda x: (-x[2], abs(x[0].duration_ms - (duration_ms or x[0].duration_ms))))
+            if any(by == "isrc" for _t, by, _s in out):
+                break
+        return sorted(out, key=lambda x: (-x[2], rank.get(x[0].provider, 99),
+                                          abs(x[0].duration_ms - (duration_ms or x[0].duration_ms))))
 
     @classmethod
-    def default(cls, client: httpx.AsyncClient, index=None) -> "Resolver":
-        return cls([ArcodProvider(client), MonochromeProvider(client)], index=index)
+    def default(cls, client: httpx.AsyncClient, index=None, spec: str | None = None) -> "Resolver":
+        """Providers from LISTEN_PROVIDERS (default "qobuz,monochrome"), in that priority order."""
+        return cls(build_providers(client, spec), index=index)
 
-    async def search(self, q: str) -> list[Track]:
-        for p in self.providers:
-            try:
-                tracks = await p.search(q)
-            except (httpx.HTTPError, ValueError, KeyError) as e:
-                log.warning("provider %s search failed: %s", p.name, e)
-                continue
-            if tracks:
-                self.remember(*tracks)
-                return tracks
-        return []
-
-    async def search_primary(self, q: str) -> list[Track]:
-        """Search only the primary (Qobuz/Arcod) provider; errors yield []."""
-        try:
-            tracks = await self.providers[0].search(q)
-        except (httpx.HTTPError, ValueError, KeyError) as e:
-            log.warning("primary search failed: %s", e)
-            return []
-        self.remember(*tracks)
-        return tracks
+    async def verify(self, url: str, headers: dict[str, str] | None = None):
+        """flac.Verdict for the bytes behind `url` (memoised by URL; transient failures are not)."""
+        if url in self._verdicts:
+            return self._verdicts[url]
+        if self.verifier is None:
+            raise RuntimeError("Resolver.verifier is not set")
+        v = await self.verifier(url, headers or {})
+        if v.format != "unknown":
+            self._verdicts[url] = v
+            while len(self._verdicts) > VERIFY_MEMO_MAX:
+                self._verdicts.popitem(last=False)
+        return v
 
     def _provider(self, name: str):
         return next((p for p in self.providers if p.name == name), None)
 
-    async def _serve(self, key: str, p, id: str, since: float | None = None) -> Resolved:
+    async def _serve(self, key: str, p, id: str, since: float | None = None, require_flac: bool = False) -> Resolved:
+        t0 = time.monotonic()
         r = await p.resolve(id)
+        if require_flac:
+            v = await self.verify(r.url, r.headers)
+            if not v.ok:  # e.g. an mp4 labelled flac: reject, the caller falls through to the next provider
+                raise NotLossless(v.format)
+        log.info("provider=%s resolve key=%s id=%s hit ms=%d", p.name, key, id, (time.monotonic() - t0) * 1000)
         # `since`: a cache hit keeps its original timestamp, so the TTL counts from when the choice was
         # made (and a recovered primary is re-checked on schedule), not from the last time it was used.
         self._served[key] = (p.name, id, self.clock() if since is None else since)
@@ -351,12 +538,13 @@ class Resolver:
                 break
         return found
 
-    async def resolve(self, key: str, hint: Track | None = None) -> Resolved:
+    async def resolve(self, key: str, hint: Track | None = None, require_flac: bool = False) -> Resolved:
         """Resolve `key`; if its provider cannot serve it, find the same recording on the other providers.
 
         `hint` (or an earlier search) supplies the title/artist/duration that fallback needs. The successful
         provider is remembered per key for RESOLVE_CACHE_TTL_S, so a dead provider is not retried each time.
-        The key the caller uses never changes; `Resolved.provider` says who actually serves it."""
+        The key the caller uses never changes; `Resolved.provider` says who actually serves it.
+        `require_flac`: every candidate stream must verify as FLAC (magic bytes) or the next provider is tried."""
         if hint is not None:
             self.remember(hint)
         tried: list[dict] = []
@@ -366,10 +554,10 @@ class Resolver:
         if (c := self._served.get(key)) and self.clock() - c[2] < RESOLVE_CACHE_TTL_S and (p := self._provider(c[0])):
             attempted.add(p.name)
             try:
-                return await self._serve(key, p, c[1], since=c[2])
+                return await self._serve(key, p, c[1], since=c[2], require_flac=require_flac)
             except _FAILS as e:
                 self._served.pop(key, None)
-                tried.append({"provider": p.name, "error": why(e)})
+                tried.append(note(p.name, e))
 
         named = self._provider(prefix)
         if named is None:
@@ -377,9 +565,9 @@ class Resolver:
         elif named.name not in attempted:
             attempted.add(named.name)
             try:
-                return await self._serve(key, named, id)
+                return await self._serve(key, named, id, require_flac=require_flac)
             except _FAILS as e:
-                tried.append({"provider": named.name, "error": why(e)})
+                tried.append(note(named.name, e))
                 log.info("%s cannot serve %s (%s); trying other providers", named.name, key, why(e))
 
         meta = self.known(key)
@@ -395,7 +583,7 @@ class Resolver:
                 continue
             for t in candidates[:MAX_FALLBACK_TRIES]:
                 try:
-                    return await self._serve(key, p, t.id)
+                    return await self._serve(key, p, t.id, require_flac=require_flac)
                 except _FAILS as e:
-                    tried.append({"provider": p.name, "error": why(e)})
+                    tried.append(note(p.name, e))
         raise NoProvider(key, tried)

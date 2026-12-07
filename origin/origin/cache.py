@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import threading
 import time
@@ -14,6 +15,7 @@ import httpx
 
 from . import flac
 
+log = logging.getLogger("origin.cache")
 DEFAULT_MAX_BYTES = 20 * 1024**3
 
 
@@ -151,7 +153,10 @@ class Cache:
         own = client is None
         http = client or httpx.AsyncClient(follow_redirects=True, timeout=60)
         try:
-            res = await resolver.resolve(track.key)
+            # a real Resolver verifies each provider's bytes and falls through; test doubles resolve plainly
+            strict = {"require_flac": True} if getattr(resolver, "verifier", None) is not None else {}
+            t0 = time.monotonic()
+            res = await resolver.resolve(track.key, **strict)
             if not (await flac.verify(res.url, res.headers, client=http)).ok:
                 return None
             h = hashlib.sha256()
@@ -171,6 +176,8 @@ class Cache:
                 if isinstance(e, httpx.HTTPError):
                     return None
                 raise
+            log.info("provider=%s download key=%s bytes=%d ms=%d", res.provider or track.provider, track.key,
+                     dest.stat().st_size, (time.monotonic() - t0) * 1000)
             return self._adopt(track.key, digest, dest)
         finally:
             if own:
