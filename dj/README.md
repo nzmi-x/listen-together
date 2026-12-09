@@ -128,7 +128,12 @@ service shows it to every member in `state.bot`. `connected` means "in a voice c
 - On connect and on `bot.channels.request` (sent by the server on attach and when the host sends `bot.refresh`) the bot
   reports `bot.channels`: every voice/stage channel with its member count; `joinable` needs a plain voice channel plus
   View Channel, Connect and Speak.
-- `bot.stop` leaves voice and stops playing but **keeps the socket**, so the host can `bot.start` again.
+- `bot.stop` stops following the room (and playing) but **stays in voice** and keeps the socket, so the host can
+  `bot.start` again. The same goes for a room that disappears. Only `/music leave` leaves voice, and only `bot.start`
+  with another `channelId` or `/music join` moves it.
+- Voice lifetime: on start the bot joins `CHANNEL_ID` if set, else the channel it was in before the restart (kept in
+  `$XDG_STATE_HOME/naz-music/channel`, default `~/.local/state/naz-music/channel`) if still joinable, else nothing (one
+  log line, no retry). If Discord drops voice, it rejoins the same channel (3 attempts, 1s/3s/8s, then one warning).
 - Volume is the same linear PCM gain as `/music volume`; mute is gain 0 while the pipe keeps being consumed, so unmuting
   continues at the room position. A bad command is logged and ignored; `bot.state` is sent regardless.
 - `/music leave` still drops the room entirely (socket included).

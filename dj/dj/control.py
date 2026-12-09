@@ -6,7 +6,11 @@ It has no Discord or websocket imports; everything outside is injected, so it is
     voice.connected / voice.channel -> (id, name) / voice.list_channels() / await voice.join(ch) / await voice.leave()
     await attach(room) -> Follower   open the in-room renderer session for `room` (receives the timeline)
     await detach()                   close it
+    on_channel(id | None)            optional: the channel the bot is meant to sit in changed (persist it)
     await send(msg)                  write to the lobby socket
+
+Voice lifetime: the bot stays in its voice channel. Only an explicit command leaves or moves it (`leave()`,
+`bot.start` with another channel, /music join). stop() and room_gone() only stop following the room.
 
 A command can never crash the process: failures are logged and `bot.state` is sent regardless.
 """
@@ -26,12 +30,17 @@ MAX_CHANNELS = 200  # the session service accepts at most this many
 class BotController:
     def __init__(self, voice, send: Callable[[dict], Awaitable[None]],
                  attach: Callable[[str], Awaitable[Follower]], detach: Callable[[], Awaitable[None]], *,
-                 volume: int = DEFAULT_VOLUME, muted: bool = False):
+                 volume: int = DEFAULT_VOLUME, muted: bool = False,
+                 on_channel: Callable[[str | None], None] | None = None,
+                 rejoin_delays: tuple[float, ...] = (1.0, 3.0, 8.0), sleep=asyncio.sleep):
         self.voice, self._send, self._attach, self._detach = voice, send, attach, detach
         self.volume, self.muted = volume, muted
         self.follower: Follower | None = None
         self.room: str | None = None
         self.following = False
+        self.target: str | None = None  # the channel we are meant to be in; None after an explicit leave
+        self._on_channel, self._rejoin_delays, self._sleep = on_channel, rejoin_delays, sleep
+        self._rejoin_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()  # one start/stop at a time (slash commands and the room can race)
 
     # ---- what we tell the room -------------------------------------------------------------------------
@@ -76,6 +85,22 @@ class BotController:
         """The follower gave up on `key` after its retry budget: tell the host once."""
         await self._error("unplayable", f"cannot resolve {key}"[:256], room or self.room)
 
+    def _set_target(self, channel_id: str | None) -> None:
+        if channel_id == self.target:
+            return
+        self.target = channel_id
+        if self._on_channel is not None:
+            try:
+                self._on_channel(channel_id)
+            except Exception:
+                log.warning("could not remember the voice channel", exc_info=True)
+
+    def _joined(self) -> None:
+        """Remember where voice actually is, so a drop rejoins exactly there."""
+        cid = self.voice.channel[0] if self.voice.connected else None
+        if cid:
+            self._set_target(cid)
+
     async def _close_room(self) -> None:
         f, self.follower, self.room, self.following = self.follower, None, None, False
         if f is not None:
@@ -107,6 +132,7 @@ class BotController:
                 await self._error("no_channel", "no voice channel to join: pick one or set CHANNEL_ID", room)
                 await self._close_room()
                 return False
+            self._joined()
             if self.follower is None:
                 self.follower = await self._attach(room)
             self.follower.volume, self.follower.muted = self.volume, self.muted
@@ -116,18 +142,103 @@ class BotController:
             return True
 
     async def stop(self) -> bool:
-        """Leave voice and close the room session. Returns whether it was following."""
+        """Stop following the room (close its session). Voice, volume and mute are untouched.
+        Returns whether it was following."""
         async with self._lock:
             was = self.following or self.room is not None
             await self._close_room()
+            log.info("stopped following; staying in voice; lobby socket kept")
+            return was
+
+    async def leave(self) -> bool:
+        """Explicit command only (/music leave): stop following AND leave voice, and forget the channel so nothing
+        rejoins it. Returns whether it was following or in voice."""
+        async with self._lock:
+            was = self.following or self.room is not None or bool(self.voice.connected)
+            self._cancel_rejoin()
+            self._set_target(None)
+            await self._close_room()
             await self.voice.leave()
-            log.info("stopped; lobby socket kept")
+            log.info("left voice on command")
             return was
 
     async def room_gone(self) -> None:
-        """The room we follow no longer exists."""
+        """The room we follow no longer exists: stop following it, stay in voice."""
         await self.stop()
         await self.report()
+
+    # ---- staying in voice ------------------------------------------------------------------------------------
+    async def startup(self, configured: str | None, remembered: str | None) -> str | None:
+        """On ready: join CHANNEL_ID if set, else the channel we were in before the restart, if still joinable,
+        else nothing (one log line). One attempt, no retry loop. Returns the channel id joined."""
+        async with self._lock:
+            if self.voice.connected:
+                self._joined()
+                return self.target
+            try:
+                known = {c["id"]: c for c in self.voice.list_channels()}
+            except Exception:
+                log.exception("startup: listing voice channels failed")
+                known = {}
+            for source, cid in (("CHANNEL_ID", configured), ("previous channel", remembered)):
+                if not cid:
+                    continue
+                cid = str(cid)
+                ch = known.get(cid)
+                if ch is None or not ch["joinable"]:
+                    log.warning("startup: %s %s is missing or not joinable", source, cid)
+                    if source == "CHANNEL_ID":
+                        return None  # configured but unusable: do not guess another channel
+                    continue
+                try:
+                    ok = await self.voice.join(cid)
+                except Exception:
+                    log.exception("startup: joining %s failed", cid)
+                    return None
+                if ok:
+                    self._joined()
+                    log.info("startup: joined %s (%s)", cid, source)
+                    return cid
+                log.warning("startup: could not join %s", cid)
+                return None
+            log.info("startup: no channel to join (no CHANNEL_ID, no joinable previous channel)")
+            return None
+
+    def voice_dropped(self) -> None:
+        """Discord dropped our voice connection. If we are meant to be somewhere, rejoin that channel."""
+        if self.target is None or (self._rejoin_task is not None and not self._rejoin_task.done()):
+            return
+        self._rejoin_task = asyncio.ensure_future(self._rejoin(self.target))
+
+    def _cancel_rejoin(self) -> None:
+        t, self._rejoin_task = self._rejoin_task, None
+        if t is not None and not t.done() and t is not asyncio.current_task():
+            t.cancel()
+
+    async def _rejoin(self, cid: str) -> bool:
+        """A few attempts with growing delays, always the same channel, then one warning."""
+        for n, delay in enumerate(self._rejoin_delays, 1):
+            await self._sleep(delay)
+            if self.target != cid:  # an explicit leave/move happened meanwhile
+                return False
+            if self.voice.connected:
+                return True
+            try:
+                async with self._lock:
+                    if self.target != cid:
+                        return False
+                    ok = await self.voice.join(cid)
+            except Exception as e:
+                log.info("rejoin %s attempt %d/%d failed: %s", cid, n, len(self._rejoin_delays), type(e).__name__)
+                continue
+            if ok:
+                log.info("rejoined voice channel=%s", cid)
+                await self.report()
+                return True
+        log.warning("could not rejoin voice channel %s after %d attempts; giving up until told to join",
+                    cid, len(self._rejoin_delays))
+        await self.report()
+        return False
 
     def set_volume(self, percent: int) -> None:
         self.volume = max(0, min(100, int(percent)))

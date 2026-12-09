@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
+from pathlib import Path
 
 import discord
 import httpx
@@ -68,7 +70,7 @@ class MusicGroup(app_commands.Group):
     async def leave(self, i: discord.Interaction):
         if (err := self._guard(i)):
             return await i.response.send_message(err, ephemeral=True)
-        was = await self.bot.controller.stop()
+        was = await self.bot.controller.leave()
         await self.bot.controller.report()
         await i.response.send_message("Left." if was else "Not in a room.", ephemeral=True)
 
@@ -154,6 +156,27 @@ class DiscordVoice:
             await g.voice_client.disconnect()
 
 
+def state_path() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "naz-music" / "channel"
+
+
+def load_channel(path: Path) -> str | None:
+    try:
+        raw = path.read_text().strip()
+    except OSError:
+        return None
+    return raw if raw.isdigit() else None
+
+
+def save_channel(path: Path, channel_id: str | None) -> None:
+    if channel_id is None:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(channel_id)
+
+
 class DJBot(discord.Client):
     def __init__(self, cfg: Config):
         super().__init__(intents=discord.Intents.default())  # no privileged intents needed
@@ -162,9 +185,14 @@ class DJBot(discord.Client):
         self.http_client = httpx.AsyncClient(timeout=15, follow_redirects=True)
         self.session: RoomSession | None = None   # the in-room socket of the room being followed
         self.follower: Follower | None = None
+        self._startup_done = False
+        self._closing = False
         self.lobby: LobbyLink | None = None       # the process-wide command socket (needs BOT_KEY)
+        self.state_file = state_path()
+        self.remembered_channel = load_channel(self.state_file)  # where we were before this start
         self.controller = BotController(DiscordVoice(self), self._to_lobby, self.attach_room, self.detach_room,
-                                        volume=DEFAULT_VOLUME)
+                                        volume=DEFAULT_VOLUME,
+                                        on_channel=lambda cid: save_channel(self.state_file, cid))
 
     async def _to_lobby(self, msg: dict) -> None:
         if self.lobby is not None:
@@ -182,6 +210,17 @@ class DJBot(discord.Client):
             self.lobby = LobbyLink(url, websockets.connect, self.controller.handle, self.controller.on_open)
             self.lobby.start()
             log.info("lobby socket starting")
+        if not self._startup_done:  # once: on_ready fires again after gateway reconnects
+            self._startup_done = True
+            cfg_ch = str(self.cfg.channel_id) if self.cfg.channel_id else None
+            await self.controller.startup(cfg_ch, self.remembered_channel)
+            await self.controller.report()
+
+    async def on_voice_state_update(self, member, before, after) -> None:
+        if self._closing or self.user is None or member.id != self.user.id or before.channel is None or after.channel is not None:
+            return
+        log.warning("voice connection dropped (channel=%s)", before.channel.id)
+        self.controller.voice_dropped()
 
     async def attach_room(self, code: str) -> Follower:
         """Open the in-room session (as the room's renderer when BOT_KEY is set) so the follower gets the timeline."""
@@ -204,7 +243,8 @@ class DJBot(discord.Client):
             await s.stop()
 
     async def close(self) -> None:
-        await self.controller.stop()
+        self._closing = True  # our own disconnect on shutdown must not trigger a rejoin
+        await self.controller.stop()  # process shutdown: keep the remembered channel for the next start
         if self.lobby is not None:
             await self.lobby.stop()
         await self.http_client.aclose()

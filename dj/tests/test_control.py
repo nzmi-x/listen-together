@@ -1,4 +1,5 @@
 """bot.* commands: volume/mute gain mapping and start/stop transitions, with a fake voice client (no Discord)."""
+import asyncio
 import json
 
 import pytest
@@ -152,15 +153,16 @@ async def test_start_reports_the_room_the_command_named_and_it_is_case_insensiti
     assert e.attached == [ROOM] and e.last["room"] == ROOM
 
 
-async def test_stop_leaves_voice_closes_the_session_and_reports_no_room():
+async def test_stop_keeps_voice_closes_the_session_and_reports_no_room():
     e = Env()
     await e.ctl.handle(START)
     await e.room_plays()
     pipe, f = e.rig.f.pipe, e.rig.f
     await e.ctl.handle({"type": "bot.stop"})
-    assert e.voice.leaves == 1 and not e.voice.connected and not e.ctl.following
+    assert e.voice.leaves == 0 and e.voice.connected and not e.ctl.following
     assert e.detached == 1 and pipe.stopped and f.pipe is None and f.active is False
-    assert e.last == idle() and e.ctl.room is None and e.ctl.follower is None
+    assert e.last == {**idle(), "connected": True, "channelId": "999", "channelName": "Configured"}
+    assert e.ctl.room is None and e.ctl.follower is None
     await e.ctl.handle(START)                                         # starting again opens a fresh session
     assert e.attached == [ROOM, ROOM] and len(e.rigs) == 2 and e.last == on(ROOM)
     await e.room_plays()
@@ -228,22 +230,119 @@ async def test_commands_never_raise_and_state_is_sent_anyway():
     assert e.ctl.muted is True
 
 
-async def test_stop_failure_still_reports():
+async def test_stop_never_touches_voice_volume_or_mute():
     e = Env()
     await e.ctl.handle(START)
+    await e.ctl.handle({"type": "bot.volume", "percent": 33})
+    await e.ctl.handle({"type": "bot.mute", "muted": True})
+    joins = list(e.voice.joins)
 
     async def boom():
-        raise RuntimeError("disconnect failed")
+        raise AssertionError("stop must not leave voice")
     e.voice.leave = boom
     await e.ctl.handle({"type": "bot.stop"})
-    assert e.last["following"] is False and len(e.sent) == 2
+    assert e.voice.joins == joins and e.last["connected"] is True and e.last["following"] is False
+    assert e.last["room"] is None and e.last["volume"] == 33 and e.last["muted"] is True
 
 
-async def test_room_gone_stops_and_reports():
+async def test_room_gone_stops_following_and_stays_in_voice():
     e = Env()
     await e.ctl.handle(START)
     await e.ctl.room_gone()
-    assert e.last == idle() and e.voice.leaves == 1 and e.detached == 1
+    assert e.last["connected"] is True and e.last["following"] is False and e.last["room"] is None
+    assert e.voice.leaves == 0 and e.detached == 1
+
+
+async def test_explicit_leave_leaves_voice_and_forgets_the_channel():
+    e = Env()
+    await e.ctl.handle(START)
+    assert await e.ctl.leave() is True
+    assert e.voice.leaves == 1 and e.ctl.target is None and not e.ctl.following
+    e.ctl.voice_dropped()                                     # nothing to rejoin after an explicit leave
+    assert e.ctl._rejoin_task is None
+
+
+# ---- staying in voice -----------------------------------------------------------------------------------------------
+class Rejoin(Env):
+    def __init__(self, delays=(0, 0, 0), **kw):
+        super().__init__(**kw)
+        self.slept: list[float] = []
+        self.remembered: list = []
+
+        async def nosleep(d):
+            self.slept.append(d)
+        self.ctl = BotController(self.voice, self._send, self._attach, self._detach, rejoin_delays=delays,
+                                 sleep=nosleep, on_channel=self.remembered.append)
+
+
+async def test_bot_start_with_a_different_channel_moves_voice_and_never_leaves():
+    e = Env()
+    await e.ctl.handle({**START, "channelId": "111"})
+    await e.ctl.handle({"type": "bot.start", "room": ROOM, "channelId": "111"})
+    e.voice.channel = ("x", "x")
+    await e.ctl.handle({"type": "bot.start", "room": ROOM, "channelId": "111"})
+    assert e.voice.joins == ["111", "111", "111"] and e.voice.leaves == 0
+    CHANNELS.append({"id": "333", "name": "Other", "members": 0, "joinable": True})
+    try:
+        await e.ctl.handle({"type": "bot.start", "room": ROOM, "channelId": "333"})
+    finally:
+        CHANNELS.pop()
+    assert e.voice.joins[-1] == "333" and e.voice.leaves == 0 and e.ctl.target == "333"
+
+
+async def test_auto_rejoin_after_a_drop_targets_the_same_channel():
+    e = Rejoin()
+    await e.ctl.handle({**START, "channelId": "111"})
+    e.voice.connected, e.voice.channel = False, (None, None)       # Discord dropped us
+    e.voice.joins.clear()
+    e.ctl.voice_dropped()
+    await e.ctl._rejoin_task
+    assert e.voice.joins == ["111"] and e.voice.connected and e.voice.leaves == 0
+    assert e.ctl.following and e.last["channelId"] == "111"
+
+
+async def test_rejoin_is_bounded_and_gives_up_with_one_warning(caplog):
+    e = Rejoin(delays=(1, 2, 3))
+    await e.ctl.handle({**START, "channelId": "111"})
+    e.voice.connected, e.voice.channel, e.voice.can_join = False, (None, None), False
+    e.voice.joins.clear()
+    with caplog.at_level("WARNING"):
+        e.ctl.voice_dropped()
+        e.ctl.voice_dropped()                                      # a second event does not start a second loop
+        await e.ctl._rejoin_task
+    assert e.voice.joins == ["111"] * 3 and e.slept == [1, 2, 3]
+    assert len([r for r in caplog.records if "could not rejoin" in r.message]) == 1
+
+
+async def test_rejoin_never_picks_another_channel_after_a_move_or_leave():
+    e = Rejoin()
+    await e.ctl.handle({**START, "channelId": "111"})
+    e.voice.connected = False
+    e.voice.joins.clear()
+    e.ctl.voice_dropped()
+    await e.ctl.leave()                                            # explicit leave while the rejoin was pending
+    await asyncio.sleep(0)
+    assert e.voice.joins == []
+
+
+async def test_startup_joins_cfg_channel_id_first():
+    e = Rejoin()
+    assert await e.ctl.startup("111", "222") == "111"
+    assert e.voice.joins == ["111"] and e.remembered == ["111"] and not e.ctl.following
+    assert e.ctl.state()["connected"] is True and e.ctl.state()["room"] is None
+
+
+async def test_startup_falls_back_to_the_previous_channel_when_joinable():
+    e = Rejoin()
+    assert await e.ctl.startup(None, "111") == "111" and e.voice.joins == ["111"]
+
+
+async def test_startup_unusable_channels_join_nothing_and_do_not_retry(caplog):
+    for cfg, prev in [(None, None), (None, "222"), (None, "333"), ("333", "111"), ("222", "111")]:
+        e = Rejoin()
+        with caplog.at_level("INFO"):
+            assert await e.ctl.startup(cfg, prev) is None
+        assert e.voice.joins == [] and e.ctl.target is None and e.ctl._rejoin_task is None
 
 
 # ---- channels chosen in the app ------------------------------------------------------------------------------------
