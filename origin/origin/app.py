@@ -12,7 +12,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
-from . import flac
+from . import flac, ytdlp
 from .accesslog import AudioLog
 from .ingest import IngestRequest, Ingestor
 from .resolver import NoProvider, Resolver, Track
@@ -20,7 +20,7 @@ from .tracks import MatchCache
 from .warm import MAX_PER_CALL, QueueFull, Warmer
 
 _FORWARD = ("content-range", "content-length", "accept-ranges", "etag", "last-modified")
-_MIME = {"flac": "audio/flac", "mp4": "audio/mp4", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
+_MIME = {"flac": "audio/flac", "mp4": "audio/mp4", "mp3": "audio/mpeg", "ogg": "audio/ogg", "webm": "audio/webm"}
 
 
 class WarmRequest(BaseModel):
@@ -125,8 +125,17 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         return Track(key=key, provider=prov, id=tid, title=title[:300], artist=artist[:300], album="",
                      duration_ms=max(int(duration_ms), 0), isrc=(isrc or None))
 
-    async def resolve_or_404(key: str, hint: Track | None = None, require_flac: bool = False):
+    def is_lossy(r) -> bool:
+        lossy = getattr(res(), "lossy", None)
+        return lossy is not None and bool(r.provider) and r.provider == lossy.name
+
+    async def resolve_or_404(key: str, hint: Track | None = None, require_flac: bool = False,
+                             allow_lossy: bool = False):
+        """`allow_lossy`: after the lossless chain fails, a last-resort lossy source may answer (see is_lossy).
+        Only /stream and /audio pass it; /match, prefetch, warm and ingest never do."""
         strict = {"require_flac": True} if require_flac and getattr(res(), "verifier", None) is not None else {}
+        if allow_lossy and getattr(res(), "lossy", None) is not None:
+            strict["allow_lossy"] = True
         try:
             return await (res().resolve(key, hint=hint, **strict) if hint else res().resolve(key, **strict))
         except NoProvider:
@@ -192,7 +201,8 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
                 return Response(b"" if request.method == "HEAD" else body, media_type="application/json",
                                 headers={"Cache-Control": "private, max-age=30", "Content-Length": str(len(body))})
         try:
-            r = await resolve_or_404(id, make_hint(id, title, artist, durationMs, isrc), require_flac=True)
+            r = await resolve_or_404(id, make_hint(id, title, artist, durationMs, isrc), require_flac=True,
+                                     allow_lossy=True)
         except NoProvider as e:
             bad = next((t["detected"] for t in e.tried if t.get("detected")), None)
             if bad is None:
@@ -200,6 +210,11 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             # every provider that answered served non-FLAC bytes: say so, never label them flac
             return JSONResponse({"error": "upstream bytes failed lossless verification", "detected": bad,
                                  "tried": e.tried}, status_code=502, headers={"Cache-Control": "no-store"})
+        if is_lossy(r):  # last resort: lossy, never labelled flac, no quality claim, not probed
+            body = json.dumps({"url": r.url, "format": ytdlp.audio_format(r.url), "lossless": False,
+                               "headers": r.headers, "provider": r.provider}, separators=(",", ":")).encode()
+            return Response(b"" if request.method == "HEAD" else body, media_type="application/json",
+                            headers={"Cache-Control": "no-store", "Content-Length": str(len(body))})
         v = await verdict(id, r)
         if not v.ok:
             return JSONResponse({"error": "upstream bytes failed lossless verification", "detected": v.format}, status_code=502,
@@ -240,8 +255,9 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             return FileResponse(hit, media_type="audio/flac", headers={"Cache-Control": "private, max-age=60",
                                                                       "X-Cache": "hit"})
         app.state.stats["cache_misses"] += 1
-        r = await resolve_or_404(id, make_hint(id, title, artist, durationMs, isrc))
-        v = await verdict(id, r)
+        r = await resolve_or_404(id, make_hint(id, title, artist, durationMs, isrc), allow_lossy=True)
+        # a lossy last-resort URL is not probed: its format comes from the URL, and it is never cached
+        v = flac.Verdict(False, ytdlp.audio_format(r.url)) if is_lossy(r) else await verdict(id, r)
         up_headers = {**r.headers, "Accept-Encoding": "identity"}
         if rng := request.headers.get("range"):
             up_headers["Range"] = rng  # forwarded verbatim

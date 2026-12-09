@@ -405,8 +405,11 @@ class Resolver:
     """Tries providers in order; first provider with results (or a working stream) wins."""
 
     def __init__(self, providers: list[Provider], clock=time.monotonic, index=None,
-                 search_timeout: float = SEARCH_TIMEOUT_S):
+                 search_timeout: float = SEARCH_TIMEOUT_S, lossy=None):
         self.providers = providers  # priority order: first is tried first and wins quality ties
+        # Last-resort LOSSY source (e.g. ytdlp.YtDlpProvider): never searched, never part of the lossless chain,
+        # only reached by resolve(..., allow_lossy=True) after every lossless provider failed for the key.
+        self.lossy = lossy
         self.clock = clock
         self.search_timeout = search_timeout
         # async (url, headers) -> flac.Verdict; set by the app. Needed for require_flac.
@@ -506,8 +509,10 @@ class Resolver:
 
     @classmethod
     def default(cls, client: httpx.AsyncClient, index=None, spec: str | None = None) -> "Resolver":
-        """Providers from LISTEN_PROVIDERS (default "qobuz,monochrome"), in that priority order."""
-        return cls(build_providers(client, spec), index=index)
+        """Providers from LISTEN_PROVIDERS (default "qobuz,monochrome"), in that priority order, plus the yt-dlp
+        last resort for YouTube Music keys (lossy, used only where the caller allows it)."""
+        from .ytdlp import YtDlpProvider
+        return cls(build_providers(client, spec), index=index, lossy=YtDlpProvider())
 
     async def verify(self, url: str, headers: dict[str, str] | None = None):
         """flac.Verdict for the bytes behind `url` (memoised by URL; transient failures are not)."""
@@ -550,7 +555,24 @@ class Resolver:
                 break
         return found
 
-    async def resolve(self, key: str, hint: Track | None = None, require_flac: bool = False) -> Resolved:
+    async def resolve(self, key: str, hint: Track | None = None, require_flac: bool = False,
+                      allow_lossy: bool = False) -> Resolved:
+        """Lossless chain first (see `_resolve_lossless`). Only if that raises NoProvider, and only when the caller
+        passes `allow_lossy`, the last-resort lossy source is tried for keys it accepts (ytm:...). Its answer has
+        `provider == self.lossy.name` and is never FLAC-verified or cached; `require_flac` applies to the
+        lossless chain only. A key the lossless chain can serve never reaches the lossy source."""
+        try:
+            return await self._resolve_lossless(key, hint=hint, require_flac=require_flac)
+        except NoProvider as e:
+            if not allow_lossy or self.lossy is None or not self.lossy.accepts(key):
+                raise
+            tried = e.tried
+        try:
+            return await self.lossy.resolve_key(key)
+        except NoProvider as e2:
+            raise NoProvider(key, tried + e2.tried) from None
+
+    async def _resolve_lossless(self, key: str, hint: Track | None = None, require_flac: bool = False) -> Resolved:
         """Resolve `key`; if its provider cannot serve it, find the same recording on the other providers.
 
         `hint` (or an earlier search) supplies the title/artist/duration that fallback needs. The successful
