@@ -11,6 +11,7 @@ whoever plays them. googlevideo URLs are bound to the resolving host's IP, so re
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -20,7 +21,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .resolver import NoProvider, Resolved
+from .resolver import NoProvider, Resolved, Track
 
 log = logging.getLogger("origin.ytdlp")
 
@@ -28,6 +29,8 @@ NAME = "ytdlp"
 TIMEOUT_S = 20.0
 URL_TTL_S = 30 * 60
 URL_CACHE_MAX = 512
+META_NEG_TTL_S = 10 * 60   # a video whose metadata lookup failed is not retried for this long
+META_NEG_MAX = 2048
 STDERR_TAIL = 300
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/131.0.0.0 Safari/537.36")
@@ -85,6 +88,7 @@ class YtDlpProvider:
         self.clock, self.timeout, self.ttl = clock, timeout, ttl
         self._urls: OrderedDict[str, tuple[float, str]] = OrderedDict()  # video id -> (resolved at, url)
         self._inflight: dict[str, asyncio.Future] = {}
+        self._meta_failed: OrderedDict[str, float] = OrderedDict()  # video id -> when its lookup failed
 
     def accepts(self, key: str) -> bool:
         return is_ytm(key)
@@ -122,6 +126,51 @@ class YtDlpProvider:
         while len(self._urls) > URL_CACHE_MAX:
             self._urls.popitem(last=False)
         return self._resolved(key, url)
+
+    def _meta_fail(self, vid: str) -> None:
+        self._meta_failed[vid] = self.clock()
+        self._meta_failed.move_to_end(vid)
+        while len(self._meta_failed) > META_NEG_MAX:
+            self._meta_failed.popitem(last=False)
+
+    async def fetch_metadata(self, key: str) -> Track | None:
+        """Title / artist / duration of a ytm key via one bounded `yt-dlp -J` run, or None.
+
+        One attempt, `self.timeout` seconds. Any failure is negative-cached per video id for META_NEG_TTL_S so a
+        dead video costs no subprocess on later requests. The artist may be "" when the uploader has none."""
+        vid = video_id(key)
+        if vid is None:
+            return None
+        failed = self._meta_failed.get(vid)
+        if failed is not None and self.clock() - failed < META_NEG_TTL_S:
+            return None
+        argv = [self.bin, "-q", "--no-warnings", "--no-playlist", "-J", f"https://music.youtube.com/watch?v={vid}"]
+        t0 = time.monotonic()
+        try:
+            code, out, _err = await self.runner(argv, self.timeout)
+            info = json.loads(out) if code == 0 else None
+        except (TimeoutError, FileNotFoundError, PermissionError, ValueError):
+            info = None
+        if not isinstance(info, dict):
+            log.warning("ytdlp metadata id=%s failed", vid)
+            self._meta_fail(vid)
+            return None
+        title = str(info.get("track") or info.get("title") or "").strip()
+        artist = ""
+        for f in ("artist", "creator", "uploader", "channel"):
+            artist = re.sub(r"\s*-\s*Topic\s*$", "", str(info.get(f) or ""), flags=re.IGNORECASE).strip()
+            if artist:
+                break
+        if not title:
+            log.warning("ytdlp metadata id=%s has no title", vid)
+            self._meta_fail(vid)
+            return None
+        dur = info.get("duration")
+        ms = int(dur * 1000) if isinstance(dur, (int, float)) and dur > 0 else None
+        log.info("ytdlp metadata recovered id=%s title=%r artist=%r ms=%d", vid, title, artist,
+                 (time.monotonic() - t0) * 1000)
+        return Track(key=key, provider="ytm", id=key.partition(":")[2], title=title, artist=artist, album="",
+                     duration_ms=ms)
 
     def _resolved(self, key: str, url: str) -> Resolved:
         return Resolved(url=url, headers={"User-Agent": UA}, provider=self.name, key=key)

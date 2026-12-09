@@ -702,6 +702,11 @@ class Resolver:
         passes `allow_lossy`, the last-resort lossy source is tried for keys it accepts (ytm:...). Its answer has
         `provider == self.lossy.name` and is never FLAC-verified or cached; `require_flac` applies to the
         lossless chain only. A key the lossless chain can serve never reaches the lossy source."""
+        if (allow_lossy and hint is None and self.lossy is not None and self.lossy.accepts(key)
+                and key not in self._served and self.known(key) is None):
+            # raw ytm key the client never described: recover title/artist so the lossless chain can search
+            if (recovered := await self.lossy.fetch_metadata(key)) is not None:
+                self.remember(recovered)
         try:
             return await self._resolve_lossless(key, hint=hint, require_flac=require_flac)
         except NoProvider as e:
