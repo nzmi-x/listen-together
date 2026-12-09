@@ -101,8 +101,8 @@ async def test_merged_search_is_cached_for_60_seconds_keyed_by_the_query():
 # ---- config -------------------------------------------------------------------------------------------------------
 def test_listen_providers_selects_order_and_ignores_unknown_and_duplicates(monkeypatch):
     c = httpx.AsyncClient()
-    assert [p.name for p in build_providers(c)] == ["qobuz", "mono"]            # default "qobuz,monochrome"
-    assert [type(p) for p in build_providers(c)] == [ArcodProvider, MonochromeAddonProvider]
+    assert [p.name for p in build_providers(c)] == ["qobuz", "mono", "netease"]  # default "qobuz,monochrome,netease"
+    assert [type(p) for p in build_providers(c)][:2] == [ArcodProvider, MonochromeAddonProvider]
     assert [p.name for p in build_providers(c, "monochrome, qobuz")] == ["mono", "qobuz"]   # order = priority
     assert [p.name for p in build_providers(c, "qobuz,nope,,QOBUZ")] == ["qobuz"]
     assert [p.name for p in build_providers(c, "monochrome,monochrome-direct")] == ["mono"]

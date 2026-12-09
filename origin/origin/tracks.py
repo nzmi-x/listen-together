@@ -73,7 +73,7 @@ class TrackIndex:
         try:
             return Track(key=key, provider=r.get("provider") or prov, id=tid, title=str(r["title"]),
                          artist=str(r["artist"]), album=str(r.get("album") or ""),
-                         duration_ms=int(r["durationMs"]), isrc=r.get("isrc") or None)
+                         duration_ms=int(r["durationMs"]) if r.get("durationMs") else None, isrc=r.get("isrc") or None)
         except (KeyError, TypeError, ValueError):
             return None
 

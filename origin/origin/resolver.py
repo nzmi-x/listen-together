@@ -1,4 +1,4 @@
-"""Provider chain: Arcod/Qobuz (hi-res primary) then Monochrome (CD fallback).
+"""Provider chain: Arcod/Qobuz (hi-res primary), Monochrome (CD fallback), NetEase via gdstudio (last lossless).
 
 Arcod endpoints used (found by probing https://arcod.xyz, unauthenticated guest):
   search : GET /api/search?q=&limit=20  -> data.tracks.items[] (data.albums.items is album-level only)
@@ -40,7 +40,7 @@ class Track:
     title: str
     artist: str
     album: str
-    duration_ms: int
+    duration_ms: int | None  # None / 0 = unknown (e.g. NetEase via gdstudio returns no duration)
     isrc: str | None = None
     cover: str | None = None
     bit_depth: int = 0      # best quality the provider advertises for this row; 0 = unknown
@@ -51,7 +51,7 @@ class Track:
         # `id` is the composite key too: a bare provider id is ambiguous (two providers can own the same number)
         # and a client that streams by `id` must never be handed one.
         return {"key": self.key, "provider": self.provider, "id": self.key, "title": self.title,
-                "artist": self.artist, "album": self.album, "durationMs": self.duration_ms,
+                "artist": self.artist, "album": self.album, "durationMs": self.duration_ms or None,
                 "isrc": self.isrc, "cover": self.cover, "bitDepth": self.bit_depth or None,
                 "sampleRate": self.sample_rate or None, "sources": [self.key, *self.also],
                 **quality_fields(self.bit_depth, self.sample_rate)}
@@ -194,13 +194,75 @@ class MonochromeAddonProvider:
         return Resolved(url=j["url"], headers={str(k): str(v) for k, v in (j.get("headers") or {}).items()})
 
 
+GDSTUDIO = "https://music-api.gdstudio.xyz/api.php"
+NETEASE_TIMEOUT_S = 15.0
+NETEASE_MIN_KBPS = 700   # anything below this is a lossy rendition, whatever the URL says
+NETEASE_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/124.0.0.0 Safari/537.36")
+
+
+class NeatProvider:
+    """NetEase Cloud Music through the public gdstudio aggregator API. No account, no token. Keys: "netease:<id>".
+
+      search : GET ?types=search&source=netease&name=<q>&count=20
+               -> [{id, name, artist[], album, pic_id, url_id, lyric_id, source}]   (no duration, no ISRC)
+      resolve: GET ?types=url&source=netease&id=<id>&br=999000 -> {url, br(kbps), size}
+    Rows have unknown duration. Whether the bytes are really FLAC is only proven by the caller's byte
+    verification (require_flac), never by `br` or the URL extension."""
+
+    name = "netease"
+
+    def __init__(self, client: httpx.AsyncClient, base: str = GDSTUDIO, timeout: float = NETEASE_TIMEOUT_S):
+        self.http, self.base = client, base
+        self.search_timeout = self.resolve_timeout = timeout  # the Resolver bounds search by this, not its 4 s default
+
+    async def _get(self, params: dict):
+        try:
+            async with asyncio.timeout(self.resolve_timeout):
+                r = await self.http.get(self.base, params=params, timeout=self.resolve_timeout)
+                r.raise_for_status()
+                return r.json()
+        except TimeoutError:
+            raise ProviderError(f"timeout after {self.resolve_timeout:g}s") from None
+
+    async def search(self, q: str) -> list[Track]:
+        rows = await self._get({"types": "search", "source": "netease", "name": q, "count": 20})
+        if not isinstance(rows, list):
+            return []
+        out = []
+        for t in rows:
+            if not isinstance(t, dict) or not t.get("id") or not t.get("name"):
+                continue
+            artist = t.get("artist") or []
+            out.append(Track(
+                key=f"{self.name}:{t['id']}", provider=self.name, id=str(t["id"]), title=str(t["name"]),
+                artist=artist if isinstance(artist, str) else ", ".join(map(str, artist)),
+                album=str(t.get("album") or ""), duration_ms=None, cover=None))  # pic needs a second API call
+        return out
+
+    async def resolve(self, id: str) -> Resolved:
+        j = await self._get({"types": "url", "source": "netease", "id": id, "br": 999000})
+        j = j if isinstance(j, dict) else {}
+        url = j.get("url")
+        if not url or not str(url).startswith(("http://", "https://")):
+            raise ProviderError("no url in reply")
+        try:
+            br = int(float(j.get("br") or 0))
+        except (TypeError, ValueError):
+            br = 0
+        if br < NETEASE_MIN_KBPS:
+            raise ProviderError(f"not lossless (br {br})")
+        return Resolved(url=str(url), headers={"User-Agent": NETEASE_UA})
+
+
 # name used in LISTEN_PROVIDERS -> factory(client). Order in the env var IS the priority.
 PROVIDER_FACTORIES = {
     "qobuz": lambda c: ArcodProvider(c),
     "monochrome": lambda c: MonochromeAddonProvider(c, os.environ.get("LISTEN_MONO_ADDON") or MONO_ADDON),
     "monochrome-direct": lambda c: MonochromeProvider(c),   # alternative to "monochrome"; same "mono:" keys
+    "netease": lambda c: NeatProvider(c, os.environ.get("LISTEN_GDSTUDIO") or GDSTUDIO),
 }
-DEFAULT_PROVIDERS = "qobuz,monochrome"
+DEFAULT_PROVIDERS = "qobuz,monochrome,netease"
 
 
 def build_providers(client: httpx.AsyncClient, spec: str | None = None) -> list:
@@ -227,6 +289,11 @@ def build_providers(client: httpx.AsyncClient, spec: str | None = None) -> list:
 DURATION_TOLERANCE_MS = 2000
 
 
+def dur_diff(a: int | None, b: int | None) -> int | None:
+    """|a - b| in ms, or None when either side is unknown (None or 0)."""
+    return abs(a - b) if a and b else None
+
+
 def match_candidates(tracks: list[Track], *, duration_ms: int, title: str = "", isrc: str | None = None,
                      tol: int = DURATION_TOLERANCE_MS) -> list[Track]:
     """Keep only tracks within `tol` ms of `duration_ms` (and, if both sides know an ISRC, equal ISRC).
@@ -235,13 +302,14 @@ def match_candidates(tracks: list[Track], *, duration_ms: int, title: str = "", 
     norm = lambda x: " ".join(x.casefold().split())  # noqa: E731
     keep = []
     for t in tracks:
-        if abs(t.duration_ms - duration_ms) > tol:
+        d = dur_diff(t.duration_ms, duration_ms)
+        if d is not None and d > tol:   # unknown duration (None/0) passes; a known one is held to `tol`
             continue
         if isrc and t.isrc and t.isrc.upper() != isrc.upper():
             continue
         keep.append(t)
     return sorted(keep, key=lambda t: (norm(t.title) != norm(title) if title else False,
-                                       abs(t.duration_ms - duration_ms)))
+                                       _unknown_last(dur_diff(t.duration_ms, duration_ms))))
 
 
 async def find_candidates(resolver, *, isrc: str | None, title: str, artist: str,
@@ -262,6 +330,10 @@ async def find_candidates(resolver, *, isrc: str | None, title: str, artist: str
     return groups
 
 
+def _unknown_last(d: int | None) -> int:
+    return d if d is not None else 10**9
+
+
 def base_title(title: str) -> str:
     """Comparable core of a title: drops (..) / [..] groups and a " - suffix", casefolded, alnum only."""
     t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title.casefold())
@@ -278,12 +350,13 @@ def fallback_candidates(tracks: list[Track], meta: Track, tol: int = DURATION_TO
     norm = lambda x: " ".join(x.casefold().split())  # noqa: E731
     out = []
     for t in tracks:
-        if abs(t.duration_ms - meta.duration_ms) > tol:
+        d = dur_diff(t.duration_ms, meta.duration_ms)
+        if d is not None and d > tol:
             continue
         same_isrc = bool(meta.isrc and t.isrc and meta.isrc.upper() == t.isrc.upper())
         if not same_isrc and base_title(t.title) != base_title(meta.title):
             continue
-        out.append((not same_isrc, norm(t.title) != norm(meta.title), abs(t.duration_ms - meta.duration_ms), t))
+        out.append((not same_isrc, norm(t.title) != norm(meta.title), _unknown_last(d), t))
     return [t for *_k, t in sorted(out, key=lambda x: x[:3])]
 
 
@@ -311,8 +384,8 @@ def score_match(t: Track, *, title: str, artist: str, duration_ms: int | None, i
 
     Guards: duration within `tol` when known; an equal ISRC proves identity, a different one rules it out;
     otherwise the core title must match and the artist must overlap."""
-    diff = abs(t.duration_ms - duration_ms) if duration_ms else None
-    if diff is not None and t.duration_ms and diff > tol:
+    diff = dur_diff(t.duration_ms, duration_ms)   # None when either side is unknown
+    if diff is not None and diff > tol:
         return None
     if isrc and t.isrc:
         if t.isrc.upper() == isrc.upper():
@@ -322,7 +395,8 @@ def score_match(t: Track, *, title: str, artist: str, duration_ms: int | None, i
         return None
     if not artist_ok(artist, t.artist):
         return None
-    closeness = 1.0 if diff is None else 1 - diff / tol
+    # unknown row duration (provider gives none) is unproven, so it ranks below a close known one
+    closeness = (1 - diff / tol) if diff is not None else (0.5 if duration_ms and not t.duration_ms else 1.0)
     exact = " ".join(t.title.casefold().split()) == " ".join(title.casefold().split())
     return "title", round(0.6 + 0.2 * closeness + (0.2 if exact else 0.1), 3)
 
@@ -443,9 +517,10 @@ class Resolver:
     async def _search_one(self, p, q: str) -> list[Track]:
         t0 = time.monotonic()
         try:
-            rows = await asyncio.wait_for(p.search(q), self.search_timeout)
+            limit = getattr(p, "search_timeout", self.search_timeout)  # a provider may declare a longer bound
+            rows = await asyncio.wait_for(p.search(q), limit)
         except asyncio.TimeoutError:
-            log.warning("provider=%s search q=%r timeout after %.1fs", p.name, q, self.search_timeout)
+            log.warning("provider=%s search q=%r timeout after %.1fs", p.name, q, limit)
             return []
         except _FAILS as e:
             log.warning("provider=%s search q=%r error=%s ms=%d", p.name, q, why(e), (time.monotonic() - t0) * 1000)
@@ -505,11 +580,11 @@ class Resolver:
             if any(by == "isrc" for _t, by, _s in out):
                 break
         return sorted(out, key=lambda x: (-x[2], rank.get(x[0].provider, 99),
-                                          abs(x[0].duration_ms - (duration_ms or x[0].duration_ms))))
+                                          _unknown_last(dur_diff(x[0].duration_ms, duration_ms))))
 
     @classmethod
     def default(cls, client: httpx.AsyncClient, index=None, spec: str | None = None) -> "Resolver":
-        """Providers from LISTEN_PROVIDERS (default "qobuz,monochrome"), in that priority order, plus the yt-dlp
+        """Providers from LISTEN_PROVIDERS (default "qobuz,monochrome,netease"), in that priority order, plus the yt-dlp
         last resort for YouTube Music keys (lossy, used only where the caller allows it)."""
         from .ytdlp import YtDlpProvider
         return cls(build_providers(client, spec), index=index, lossy=YtDlpProvider())
