@@ -117,11 +117,11 @@ async def test_resolver_gives_netease_its_own_search_bound_not_the_4s_default():
 
 # ---- order -------------------------------------------------------------------------------------------------------
 
-def test_default_order_is_qobuz_monochrome_netease_then_ytdlp_last_resort(monkeypatch):
+def test_default_order_is_netease_qobuz_monochrome_then_ytdlp_last_resort(monkeypatch):
     monkeypatch.delenv("LISTEN_PROVIDERS", raising=False)
     r = Resolver.default(httpx.AsyncClient())
-    assert [p.name for p in r.providers] == ["qobuz", "mono", "netease"]
-    assert [type(p) for p in r.providers][-1] is NeatProvider and r.lossy.name == "ytdlp"
+    assert [p.name for p in r.providers] == ["netease", "qobuz", "mono"]
+    assert [type(p) for p in r.providers][0] is NeatProvider and r.lossy.name == "ytdlp"
     assert [p.name for p in build_providers(httpx.AsyncClient(), "netease")] == ["netease"]
 
 

@@ -88,6 +88,10 @@ class NoProvider(Exception):
         return {"error": str(self), "tried": self.tried}
 
 
+class CircuitOpen(ProviderError):
+    """The provider answered 429 / refused connections a moment ago: skipped without a request."""
+
+
 class Provider(Protocol):
     name: str
 
@@ -262,7 +266,9 @@ PROVIDER_FACTORIES = {
     "monochrome-direct": lambda c: MonochromeProvider(c),   # alternative to "monochrome"; same "mono:" keys
     "netease": lambda c: NeatProvider(c, os.environ.get("LISTEN_GDSTUDIO") or GDSTUDIO),
 }
-DEFAULT_PROVIDERS = "qobuz,monochrome,netease"
+# Temporary, health-driven order: qobuz (Arcod) and monochrome are currently dead, so the working lossless
+# source goes first. Restore "qobuz,monochrome,netease" once they recover. LISTEN_PROVIDERS overrides it.
+DEFAULT_PROVIDERS = "netease,qobuz,monochrome"
 
 
 def build_providers(client: httpx.AsyncClient, spec: str | None = None) -> list:
@@ -447,10 +453,17 @@ SEARCH_CACHE_TTL_S = 60
 SEARCH_CACHE_MAX = 256
 VERIFY_MEMO_MAX = 1024
 
+BREAKER_TTL_S = 60       # a provider that answered 429 / refused the connection is skipped this long
+RETRY_429_S = 1.2        # one retry after this pause before the breaker opens
 RESOLVE_CACHE_TTL_S = 600
 META_MAX = 5000
 MAX_FALLBACK_TRIES = 3
 _FAILS = (httpx.HTTPError, ProviderError, KeyError, ValueError)
+_CONNECT_FAILS = (httpx.ConnectError, httpx.ConnectTimeout)
+
+
+def _rate_limited(e: Exception) -> bool:
+    return isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429
 
 
 def why(e: Exception) -> str:
@@ -479,13 +492,18 @@ class Resolver:
     """Tries providers in order; first provider with results (or a working stream) wins."""
 
     def __init__(self, providers: list[Provider], clock=time.monotonic, index=None,
-                 search_timeout: float = SEARCH_TIMEOUT_S, lossy=None):
+                 search_timeout: float = SEARCH_TIMEOUT_S, lossy=None, sleep=asyncio.sleep,
+                 breaker_ttl: float = BREAKER_TTL_S):
         self.providers = providers  # priority order: first is tried first and wins quality ties
         # Last-resort LOSSY source (e.g. ytdlp.YtDlpProvider): never searched, never part of the lossless chain,
         # only reached by resolve(..., allow_lossy=True) after every lossless provider failed for the key.
         self.lossy = lossy
         self.clock = clock
+        self.sleep = sleep
         self.search_timeout = search_timeout
+        self.breaker_ttl = breaker_ttl
+        self._open: dict[str, tuple[float, str]] = {}   # provider -> (opened at, reason); in-memory circuit breaker
+        self._failing: set[str] = set()                 # providers whose last resolve failed (any reason)
         # async (url, headers) -> flac.Verdict; set by the app. Needed for require_flac.
         self.verifier = None
         self._verdicts: OrderedDict[str, object] = OrderedDict()
@@ -514,11 +532,52 @@ class Resolver:
     def known(self, key: str) -> Track | None:
         return self.meta.get(key) or (self.index.get(key) if self.index is not None else None)
 
+    # ---- circuit breaker ----------------------------------------------------------------------------------------
+
+    def circuit_open(self, name: str) -> str | None:
+        """Why `name` is being skipped ("HTTP 429", "ConnectError"), or None when it may be called."""
+        hit = self._open.get(name)
+        if hit is None:
+            return None
+        if self.clock() - hit[0] >= self.breaker_ttl:
+            del self._open[name]
+            return None
+        return hit[1]
+
+    def open_providers(self) -> dict[str, str]:
+        return {p.name: r for p in self.providers if (r := self.circuit_open(p.name))}
+
+    def suspect(self, name: str) -> bool:
+        """True when `name` is circuit-open or its last resolve failed: a stored verdict for it is not trusted."""
+        return name in self._failing or self.circuit_open(name) is not None
+
+    async def _call(self, p, fn, *args):
+        """`fn(*args)` on provider `p` behind the breaker. 429 gets one retry after RETRY_429_S; a second 429 or a
+        connection failure opens the breaker for `breaker_ttl`. Any success closes it."""
+        if (reason := self.circuit_open(p.name)):
+            raise CircuitOpen(f"circuit open: {reason}")
+        try:
+            try:
+                out = await fn(*args)
+            except httpx.HTTPStatusError as e:
+                if not _rate_limited(e):
+                    raise
+                log.info("provider=%s 429, retrying once in %.1fs", p.name, RETRY_429_S)
+                await self.sleep(RETRY_429_S)
+                out = await fn(*args)
+        except (httpx.HTTPStatusError, *_CONNECT_FAILS) as e:
+            if _rate_limited(e) or isinstance(e, _CONNECT_FAILS):
+                self._open[p.name] = (self.clock(), why(e))
+                log.warning("provider=%s circuit open for %.0fs (%s)", p.name, self.breaker_ttl, why(e))
+            raise
+        self._open.pop(p.name, None)
+        return out
+
     async def _search_one(self, p, q: str) -> list[Track]:
         t0 = time.monotonic()
         try:
             limit = getattr(p, "search_timeout", self.search_timeout)  # a provider may declare a longer bound
-            rows = await asyncio.wait_for(p.search(q), limit)
+            rows = await asyncio.wait_for(self._call(p, p.search, q), limit)
         except asyncio.TimeoutError:
             log.warning("provider=%s search q=%r timeout after %.1fs", p.name, q, limit)
             return []
@@ -584,7 +643,7 @@ class Resolver:
 
     @classmethod
     def default(cls, client: httpx.AsyncClient, index=None, spec: str | None = None) -> "Resolver":
-        """Providers from LISTEN_PROVIDERS (default "qobuz,monochrome,netease"), in that priority order, plus the yt-dlp
+        """Providers from LISTEN_PROVIDERS (default DEFAULT_PROVIDERS), in that priority order, plus the yt-dlp
         last resort for YouTube Music keys (lossy, used only where the caller allows it)."""
         from .ytdlp import YtDlpProvider
         return cls(build_providers(client, spec), index=index, lossy=YtDlpProvider())
@@ -607,11 +666,18 @@ class Resolver:
 
     async def _serve(self, key: str, p, id: str, since: float | None = None, require_flac: bool = False) -> Resolved:
         t0 = time.monotonic()
-        r = await p.resolve(id)
-        if require_flac:
-            v = await self.verify(r.url, r.headers)
-            if not v.ok:  # e.g. an mp4 labelled flac: reject, the caller falls through to the next provider
-                raise NotLossless(v.format)
+        try:
+            r = await self._call(p, p.resolve, id)
+            if require_flac:
+                v = await self.verify(r.url, r.headers)
+                if not v.ok:  # e.g. an mp4 labelled flac: reject, the caller falls through to the next provider
+                    raise NotLossless(v.format)
+        except CircuitOpen:
+            raise
+        except _FAILS:
+            self._failing.add(p.name)
+            raise
+        self._failing.discard(p.name)
         log.info("provider=%s resolve key=%s id=%s hit ms=%d", p.name, key, id, (time.monotonic() - t0) * 1000)
         # `since`: a cache hit keeps its original timestamp, so the TTL counts from when the choice was
         # made (and a recovered primary is re-checked on schedule), not from the last time it was used.
@@ -622,7 +688,7 @@ class Resolver:
         found: list[Track] = []
         for q in ([meta.isrc] if meta.isrc else []) + [f"{meta.artist} {meta.title}".strip()]:
             try:
-                found = fallback_candidates(await p.search(q), meta)
+                found = fallback_candidates(await self._call(p, p.search, q), meta)
             except _FAILS as e:
                 log.warning("fallback search on %s failed: %s", p.name, why(e))
                 continue
@@ -665,7 +731,8 @@ class Resolver:
             try:
                 return await self._serve(key, p, c[1], since=c[2], require_flac=require_flac)
             except _FAILS as e:
-                self._served.pop(key, None)
+                if not isinstance(e, CircuitOpen):
+                    self._served.pop(key, None)
                 tried.append(note(p.name, e))
 
         named = self._provider(prefix)
@@ -685,6 +752,9 @@ class Resolver:
             raise NoProvider(key, tried)
         for p in self.providers:
             if p.name in attempted:
+                continue
+            if (reason := self.circuit_open(p.name)):
+                tried.append({"provider": p.name, "error": f"circuit open: {reason}"})
                 continue
             candidates = await self._search_other(p, meta)
             if not candidates:

@@ -292,20 +292,45 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             state["ingestor"] = Ingestor(res(), cache, library, http())
         return state["ingestor"]
 
+    def provider_open(name: str) -> bool:
+        return bool(getattr(res(), "circuit_open", lambda _n: None)(name))
+
+    async def serves_lossless(key: str) -> tuple | None:
+        """(resolved, verdict) when `key`'s own provider serves verified FLAC right now, else None.
+        A fallback copy from another provider does not count: /match must not return a key whose provider is dead."""
+        prov = key.partition(":")[0]
+        if provider_open(prov):
+            return None
+        try:
+            r = await resolve_or_404(key, require_flac=True)
+            v = await verdict(key, r)
+        except (NoProvider, HTTPException, KeyError, httpx.HTTPError, ValueError):
+            return None
+        if (r.provider and r.provider != prov) or not v.ok or v.info is None:
+            return None
+        return r, v
+
     async def match_row(title: str, artist: str, duration_ms: int | None, isrc: str | None) -> dict | None:
-        """The /match logic: cached mapping, else search + guards + stream verification. None if no match."""
+        """The /match logic: cached mapping, else search + guards + stream verification. None if no match.
+        A cached mapping whose provider is circuit-open or has been failing is re-verified, never trusted."""
         h = MatchCache.hash(title, artist, duration_ms, isrc)
         row = state["matches"].get(h)
+        if row is not None:
+            prov = row["key"].partition(":")[0]
+            if provider_open(prov) or (getattr(res(), "suspect", lambda _n: False)(prov)
+                                       and await serves_lossless(row["key"]) is None):
+                row = None   # stale: fall through to a fresh search (the cache is overwritten on success)
         if row is None:
             found = await res().match(title=title, artist=artist, duration_ms=duration_ms, isrc=isrc)
-            for cand, by, score in found[:MAX_MATCH_TRIES]:
-                try:
-                    r = await resolve_or_404(cand.key, require_flac=True)
-                    v = await verdict(cand.key, r)
-                except (NoProvider, HTTPException, KeyError, httpx.HTTPError, ValueError):
+            tries: dict[str, int] = {}   # per provider, so a dead one cannot use up the budget of the next
+            for cand, by, score in found:
+                if provider_open(cand.provider) or tries.get(cand.provider, 0) >= MAX_MATCH_TRIES:
                     continue
-                if not v.ok or v.info is None:
+                tries[cand.provider] = tries.get(cand.provider, 0) + 1
+                ok = await serves_lossless(cand.key)
+                if ok is None:
                     continue
+                v = ok[1]
                 row = {"key": cand.key, "quality": {"bitDepth": v.info.bit_depth, "sampleRate": v.info.sample_rate},
                        "matchedBy": by, "score": score}
                 state["matches"].put(h, row)
@@ -320,7 +345,10 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         auth(t)
         row = await match_row(body.title, body.artist, body.durationMs, body.isrc)
         if row is None:
-            return JSONResponse({"error": "no match"}, status_code=404, headers={"Cache-Control": "no-store"})
+            body_ = {"error": "no match"}
+            if skipped := getattr(res(), "open_providers", dict)():   # say which providers were not even asked
+                body_["skipped"] = [{"provider": n, "error": f"circuit open: {r}"} for n, r in skipped.items()]
+            return JSONResponse(body_, status_code=404, headers={"Cache-Control": "no-store"})
         known = res().known(row["key"])
         if body.key:  # the caller's own key is remembered too, so a later bare /stream/<key> can fall back
             kp, _, kid = body.key.partition(":")
