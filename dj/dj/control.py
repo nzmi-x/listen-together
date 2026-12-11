@@ -4,6 +4,8 @@ The controller owns what the bot is doing: which room it follows, which voice ch
 It has no Discord or websocket imports; everything outside is injected, so it is unit-tested with fakes.
 
     voice.connected / voice.channel -> (id, name) / voice.list_channels() / await voice.join(ch) / await voice.leave()
+    voice.reconnecting               True while the library holds a voice client that is (re)connecting
+    voice.keep_audio()               make sure the one audio player runs (silence while idle) if connected
     await attach(room) -> Follower   open the in-room renderer session for `room` (receives the timeline)
     await detach()                   close it
     on_channel(id | None)            optional: the channel the bot is meant to sit in changed (persist it)
@@ -11,6 +13,10 @@ It has no Discord or websocket imports; everything outside is injected, so it is
 
 Voice lifetime: the bot stays in its voice channel. Only an explicit command leaves or moves it (`leave()`,
 `bot.start` with another channel, /music join). stop() and room_gone() only stop following the room.
+
+Drops: discord.py reconnects a dropped voice connection by itself (close 1006 -> "Reconnecting in ~1 s"). Our
+watcher never races it: it waits REJOIN_GRACE_S, keeps waiting while the library is still reconnecting, and only
+if the voice client is then gone entirely does it try ONE join of the same channel.
 
 A command can never crash the process: failures are logged and `bot.state` is sent regardless.
 """
@@ -25,6 +31,11 @@ from .follower import DEFAULT_VOLUME, Follower
 
 log = logging.getLogger(f"{LOG_TAG}.control")
 MAX_CHANNELS = 200  # the session service accepts at most this many
+REJOIN_GRACE_S = 10.0  # let discord.py's own voice reconnect finish before we look
+
+
+class VoiceBusy(Exception):
+    """voice.join found the library already (re)connecting: it is handling it, this is not a failure."""
 
 
 class BotController:
@@ -32,14 +43,14 @@ class BotController:
                  attach: Callable[[str], Awaitable[Follower]], detach: Callable[[], Awaitable[None]], *,
                  volume: int = DEFAULT_VOLUME, muted: bool = False,
                  on_channel: Callable[[str | None], None] | None = None,
-                 rejoin_delays: tuple[float, ...] = (1.0, 3.0, 8.0), sleep=asyncio.sleep):
+                 rejoin_grace: float = REJOIN_GRACE_S, sleep=asyncio.sleep):
         self.voice, self._send, self._attach, self._detach = voice, send, attach, detach
         self.volume, self.muted = volume, muted
         self.follower: Follower | None = None
         self.room: str | None = None
         self.following = False
         self.target: str | None = None  # the channel we are meant to be in; None after an explicit leave
-        self._on_channel, self._rejoin_delays, self._sleep = on_channel, rejoin_delays, sleep
+        self._on_channel, self._rejoin_grace, self._sleep = on_channel, rejoin_grace, sleep
         self._rejoin_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()  # one start/stop at a time (slash commands and the room can race)
 
@@ -128,7 +139,12 @@ class BotController:
             if self.room not in (None, room):
                 log.info("switching from room=%s to room=%s", self.room, room)
                 await self._close_room()
-            if not await self.voice.join(channel):
+            try:
+                joined = await self.voice.join(channel)
+            except VoiceBusy:
+                await self._error("no_channel", "voice is reconnecting; try again in a moment", room)
+                return False
+            if not joined:
                 await self._error("no_channel", "no voice channel to join: pick one or set CHANNEL_ID", room)
                 await self._close_room()
                 return False
@@ -216,29 +232,36 @@ class BotController:
             t.cancel()
 
     async def _rejoin(self, cid: str) -> bool:
-        """A few attempts with growing delays, always the same channel, then one warning."""
-        for n, delay in enumerate(self._rejoin_delays, 1):
-            await self._sleep(delay)
-            if self.target != cid:  # an explicit leave/move happened meanwhile
-                return False
-            if self.voice.connected:
-                return True
-            try:
-                async with self._lock:
-                    if self.target != cid:
-                        return False
-                    ok = await self.voice.join(cid)
-            except Exception as e:
-                log.info("rejoin %s attempt %d/%d failed: %s", cid, n, len(self._rejoin_delays), type(e).__name__)
-                continue
+        """After a drop: wait the grace period, keep waiting while discord.py is still reconnecting (never join over
+        it), then either confirm the library got us back or, if the voice client is gone, try ONE join. One log line."""
+        await self._sleep(self._rejoin_grace)
+        while self.target == cid and not self.voice.connected and self.voice.reconnecting:
+            await self._sleep(self._rejoin_grace)
+        if self.target != cid:  # an explicit leave/move happened meanwhile
+            return False
+        if self.voice.connected:
+            self.voice.keep_audio()  # the player gives up if a reconnect outlasts its own wait: restart it
+            log.info("voice back in channel=%s (discord.py reconnected)", cid)
+            await self.report()
+            return True
+        try:
+            async with self._lock:
+                if self.target != cid or self.voice.connected:
+                    return self.voice.connected
+                ok = await self.voice.join(cid)
+        except VoiceBusy as e:
+            log.info("rejoin %s: library already handling it (%s)", cid, e)
+            return False
+        except Exception as e:
+            ok = False
+            log.warning("rejoin %s failed: %s; staying out until told to join", cid, type(e).__name__)
+        else:
             if ok:
                 log.info("rejoined voice channel=%s", cid)
-                await self.report()
-                return True
-        log.warning("could not rejoin voice channel %s after %d attempts; giving up until told to join",
-                    cid, len(self._rejoin_delays))
+            else:
+                log.warning("could not rejoin voice channel %s; staying out until told to join", cid)
         await self.report()
-        return False
+        return bool(ok)
 
     def set_volume(self, percent: int) -> None:
         self.volume = max(0, min(100, int(percent)))

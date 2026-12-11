@@ -20,9 +20,15 @@ CHANNELS = [{"id": "111", "name": "General", "members": 3, "joinable": True},
 class FakeVoice:
     def __init__(self, can_join=True, join_error=None):
         self.connected, self.can_join, self.join_error = False, can_join, join_error
+        self.reconnecting = False
         self.channel = (None, None)
         self.joins: list = []
         self.leaves = 0
+        self.audio_checks = 0
+
+    def keep_audio(self):
+        self.audio_checks += 1
+        return False
 
     def list_channels(self):
         return [dict(c) for c in CHANNELS]
@@ -264,14 +270,17 @@ async def test_explicit_leave_leaves_voice_and_forgets_the_channel():
 
 # ---- staying in voice -----------------------------------------------------------------------------------------------
 class Rejoin(Env):
-    def __init__(self, delays=(0, 0, 0), **kw):
+    def __init__(self, grace=10.0, **kw):
         super().__init__(**kw)
         self.slept: list[float] = []
         self.remembered: list = []
+        self.during_sleep = None          # callable(n) run at each sleep: lets a test change the voice mid-wait
 
         async def nosleep(d):
             self.slept.append(d)
-        self.ctl = BotController(self.voice, self._send, self._attach, self._detach, rejoin_delays=delays,
+            if self.during_sleep is not None:
+                self.during_sleep(len(self.slept))
+        self.ctl = BotController(self.voice, self._send, self._attach, self._detach, rejoin_grace=grace,
                                  sleep=nosleep, on_channel=self.remembered.append)
 
 
@@ -290,28 +299,74 @@ async def test_bot_start_with_a_different_channel_moves_voice_and_never_leaves()
     assert e.voice.joins[-1] == "333" and e.voice.leaves == 0 and e.ctl.target == "333"
 
 
-async def test_auto_rejoin_after_a_drop_targets_the_same_channel():
+async def test_watcher_joins_once_after_the_grace_window_when_the_library_gave_up():
     e = Rejoin()
     await e.ctl.handle({**START, "channelId": "111"})
-    e.voice.connected, e.voice.channel = False, (None, None)       # Discord dropped us
+    e.voice.connected, e.voice.channel = False, (None, None)       # dropped, and no voice client left
     e.voice.joins.clear()
     e.ctl.voice_dropped()
     await e.ctl._rejoin_task
+    assert e.slept == [10.0]                                       # nothing before the grace period
     assert e.voice.joins == ["111"] and e.voice.connected and e.voice.leaves == 0
     assert e.ctl.following and e.last["channelId"] == "111"
 
 
-async def test_rejoin_is_bounded_and_gives_up_with_one_warning(caplog):
-    e = Rejoin(delays=(1, 2, 3))
+async def test_watcher_does_nothing_while_the_library_reconnects_and_never_joins_over_it(caplog):
+    e = Rejoin()
+    await e.ctl.handle({**START, "channelId": "111"})
+    e.voice.connected, e.voice.reconnecting = False, True          # 1006 -> discord.py "Reconnecting in ~1 s"
+    e.voice.joins.clear()
+
+    def library_finishes(n):
+        if n == 3:                                                 # still reconnecting for two grace windows
+            e.voice.connected, e.voice.reconnecting = True, False
+    e.during_sleep = library_finishes
+    with caplog.at_level("INFO", logger="naz-music.control"):
+        e.ctl.voice_dropped()
+        e.ctl.voice_dropped()                                      # a second event does not start a second watcher
+        assert await e.ctl._rejoin_task is True
+    assert e.voice.joins == [] and e.slept == [10.0] * 3
+    assert e.voice.audio_checks == 1                               # only makes sure the silent player is running
+    assert [r.message for r in caplog.records if "rejoin" in r.message or "voice back" in r.message] == [
+        "voice back in channel=111 (discord.py reconnected)"]
+
+
+async def test_watcher_joins_once_when_the_library_stops_reconnecting_without_success():
+    e = Rejoin()
+    await e.ctl.handle({**START, "channelId": "111"})
+    e.voice.connected, e.voice.reconnecting = False, True
+    e.voice.joins.clear()
+    e.during_sleep = lambda n: setattr(e.voice, "reconnecting", n < 2)   # library gives up during the 2nd wait
+    e.ctl.voice_dropped()
+    await e.ctl._rejoin_task
+    assert e.voice.joins == ["111"] and e.slept == [10.0, 10.0]
+
+
+async def test_rejoin_is_a_single_attempt_with_one_warning(caplog):
+    e = Rejoin()
     await e.ctl.handle({**START, "channelId": "111"})
     e.voice.connected, e.voice.channel, e.voice.can_join = False, (None, None), False
     e.voice.joins.clear()
     with caplog.at_level("WARNING"):
         e.ctl.voice_dropped()
-        e.ctl.voice_dropped()                                      # a second event does not start a second loop
-        await e.ctl._rejoin_task
-    assert e.voice.joins == ["111"] * 3 and e.slept == [1, 2, 3]
+        assert await e.ctl._rejoin_task is False
+    assert e.voice.joins == ["111"] and e.slept == [10.0]
     assert len([r for r in caplog.records if "could not rejoin" in r.message]) == 1
+
+
+async def test_client_exception_on_rejoin_means_the_library_has_it_not_a_failure(caplog):
+    from dj.control import VoiceBusy
+    e = Rejoin()
+    await e.ctl.handle({**START, "channelId": "111"})
+    e.voice.connected, e.voice.join_error = False, VoiceBusy("Already connected to a voice channel.")
+    e.voice.joins.clear()
+    with caplog.at_level("INFO", logger="naz-music.control"):
+        e.ctl.voice_dropped()
+        assert await e.ctl._rejoin_task is False
+    assert e.voice.joins == ["111"]                                # one attempt, no retry loop
+    assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+    assert [r.message for r in caplog.records if "rejoin" in r.message] == [
+        "rejoin 111: library already handling it (Already connected to a voice channel.)"]
 
 
 async def test_rejoin_never_picks_another_channel_after_a_move_or_leave():

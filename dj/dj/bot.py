@@ -1,6 +1,7 @@
 """Discord front end: /music join|leave|now|volume. Everything else lives in follower/session."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -15,13 +16,14 @@ from discord import app_commands
 from .audio import RoomAudio
 from .branding import APP_NAME, LOG_TAG
 from .config import Config
-from .control import BotController
+from .control import BotController, VoiceBusy
 from .follower import DEFAULT_VOLUME, Follower
 from .pipe import FFmpegPipe
 from .session import LobbyLink, RoomSession, lobby_url, make_resolver, new_client_id, ws_url
 
 log = logging.getLogger(f"{LOG_TAG}.bot")
 CODE_RE = re.compile(r"^[A-Za-z0-9]{4,12}$")
+PLAYER_RESTART_S = 1.0  # a stopped audio player is re-checked after this, so a crash cannot spin
 
 
 def normalize_code(raw: str) -> str | None:
@@ -140,14 +142,52 @@ class DiscordVoice:
             channel = vc.channel  # stay where we are
         if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
             return False
-        if vc is None:
-            vc = await channel.connect(self_deaf=True)
-        elif vc.channel.id != channel.id:
-            await vc.move_to(channel)
-        if vc.is_playing():
-            vc.stop()
-        vc.play(RoomAudio(self.bot), after=lambda e: log.warning("voice player stopped: %s", e) if e else None)
+        try:
+            if vc is None:
+                vc = await channel.connect(self_deaf=True)
+            elif not vc.is_connected():
+                # discord.py is mid (re)connect. Never stop/replay over it: the running player resumes by itself.
+                if vc.channel is not None and vc.channel.id == channel.id:
+                    return True
+                raise VoiceBusy(f"reconnecting to {getattr(vc.channel, 'id', None)}")
+            elif vc.channel.id != channel.id:
+                await vc.move_to(channel)
+        except discord.ClientException as e:  # "Already connected" / "Not connected": the library owns it
+            raise VoiceBusy(str(e)) from e
+        self.keep_audio()
         log.info("in voice channel=%s", channel.id)
+        return True
+
+    @property
+    def reconnecting(self) -> bool:
+        """discord.py keeps the VoiceClient while it reconnects; it is removed only once it gives up or we leave."""
+        g = self._guild()
+        return bool(g and g.voice_client is not None and not g.voice_client.is_connected())
+
+    def keep_audio(self) -> bool:
+        """Run the ONE audio player while voice is connected. RoomAudio sends silence while idle (keeps RTP flowing
+        and the UDP path warm) and the room's frames the moment a track is aligned: no player restart per track.
+        Never stops a running player. Returns whether it started one."""
+        g = self._guild()
+        vc = g.voice_client if g is not None else None
+        if vc is None or not vc.is_connected() or vc.is_playing() or vc.is_paused():
+            return False
+        loop = asyncio.get_running_loop()
+
+        def ended(err):  # player thread: leave/disconnect, an aborted reconnect wait, or a crash
+            if err:
+                log.warning("voice player stopped: %s", err)
+            if not self.bot.is_closed():
+                try:
+                    loop.call_soon_threadsafe(loop.call_later, PLAYER_RESTART_S, self.keep_audio)
+                except RuntimeError:  # loop already closed
+                    pass
+        try:
+            vc.play(RoomAudio(self.bot), after=ended)
+        except discord.ClientException as e:
+            log.info("audio player not started: %s", e)
+            return False
+        log.info("voice audio running (silence until a track plays)")
         return True
 
     async def leave(self) -> None:
