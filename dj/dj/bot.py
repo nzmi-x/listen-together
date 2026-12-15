@@ -20,6 +20,7 @@ from .control import BotController, VoiceBusy
 from .follower import DEFAULT_VOLUME, Follower
 from .pipe import FFmpegPipe
 from .session import LobbyLink, RoomSession, lobby_url, make_resolver, new_client_id, ws_url
+from .together import TogetherSession
 
 log = logging.getLogger(f"{LOG_TAG}.bot")
 CODE_RE = re.compile(r"^[A-Za-z0-9]{4,12}$")
@@ -223,7 +224,8 @@ class DJBot(discord.Client):
         self.cfg = cfg
         self.tree = app_commands.CommandTree(self)
         self.http_client = httpx.AsyncClient(timeout=15, follow_redirects=True)
-        self.session: RoomSession | None = None   # the in-room socket of the room being followed
+        self.session: RoomSession | TogetherSession | None = None   # the in-room socket of the room being followed
+        self.together_tokens: dict = {}           # Together membership tokens, in memory only (never logged)
         self.follower: Follower | None = None
         self._startup_done = False
         self._closing = False
@@ -270,8 +272,15 @@ class DJBot(discord.Client):
                             lambda: time.time_ns() // 1_000_000, volume=self.controller.volume)
         follower.room_code, follower.muted, follower.active = code, self.controller.muted, False
         follower.on_unplayable = lambda key: self.controller.unplayable(key, code)
-        url = ws_url(self.cfg.session_base, code, new_client_id(), bot_key=self.cfg.bot_key)
         self.follower = follower
+        if self.cfg.together_base:
+            self.session = TogetherSession(self.cfg.together_base, code, follower, self.http_client,
+                                           websockets.connect, on_gone=self.controller.room_gone,
+                                           tokens=self.together_tokens)
+            self.session.start()
+            log.info("attached to together party=%s", code)
+            return follower
+        url = ws_url(self.cfg.session_base, code, new_client_id(), bot_key=self.cfg.bot_key)
         self.session = RoomSession(url, follower, websockets.connect, on_gone=self.controller.room_gone)
         self.session.start()
         log.info("attached to room=%s renderer=%s", code, bool(self.cfg.bot_key))

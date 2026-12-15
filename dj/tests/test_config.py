@@ -32,3 +32,14 @@ def test_error_messages_do_not_leak_values():
     with pytest.raises(ConfigError) as e:
         load({**ENV, "GUILD_ID": "SUPERSECRETTOKEN"})
     assert "SUPERSECRETTOKEN" not in str(e.value)
+
+
+def test_together_base_optional_and_validated():
+    c = load(ENV)
+    assert c.together_base is None and c.session_base == "https://listen.tinymong.dev"  # absent = legacy
+    assert load({**ENV, "TOGETHER_BASE": "  "}).together_base is None
+    t = load({**ENV, "TOGETHER_BASE": "https://together.tinymong.dev/", "BOT_KEY": "BOTKEYSECRET"})
+    assert t.together_base == "https://together.tinymong.dev" and t.session_base == "https://listen.tinymong.dev"
+    assert "together.tinymong.dev" in repr(t) and "BOTKEYSECRET" not in repr(t)
+    with pytest.raises(ConfigError):
+        load({**ENV, "TOGETHER_BASE": "ws://nope"})
