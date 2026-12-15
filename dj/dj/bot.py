@@ -206,7 +206,7 @@ async def run_botcmd(controller, code: str, frame: dict) -> None:
             await controller.start(code, None)  # None: the configured CHANNEL_ID, the owner's general channel
         elif action == "stop":
             log.info("botcmd stop")
-            await controller.stop()  # stops following only; voice stays
+            await controller.silence()  # audio only: the party session stays attached so start can resume; voice stays
         elif action == "volume":
             percent = frame.get("percent")
             if isinstance(percent, bool) or not isinstance(percent, int):

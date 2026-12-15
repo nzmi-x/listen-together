@@ -166,6 +166,17 @@ class BotController:
             log.info("stopped following; staying in voice; lobby socket kept")
             return was
 
+    async def silence(self) -> bool:
+        """A Together host's botcmd stop: stop producing audio but keep the room session attached (so a later botcmd
+        start, which arrives over that same session, can resume) and stay in voice. Returns whether it was following."""
+        async with self._lock:
+            was = self.following
+            if self.follower is not None:
+                await self.follower.set_active(False)
+            self.following = False
+            log.info("silenced; room session kept; staying in voice")
+            return was
+
     async def leave(self) -> bool:
         """Explicit command only (/music leave): stop following AND leave voice, and forget the channel so nothing
         rejoins it. Returns whether it was following or in voice."""
