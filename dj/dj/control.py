@@ -53,6 +53,7 @@ class BotController:
         self._on_channel, self._rejoin_grace, self._sleep = on_channel, rejoin_grace, sleep
         self._rejoin_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()  # one start/stop at a time (slash commands and the room can race)
+        self.last_error: tuple[str, str] | None = None  # newest _error, for the HTTP control API
 
     # ---- what we tell the room -------------------------------------------------------------------------
     def state(self) -> dict:
@@ -88,6 +89,7 @@ class BotController:
         await self.report_channels()
 
     async def _error(self, code: str, message: str, room: str | None = None) -> None:
+        self.last_error = (code, message)
         log.warning("%s: %s", code, message)
         await self._say({"type": "error", "code": code, "message": message, **({"room": room} if room else {})})
 
@@ -154,6 +156,7 @@ class BotController:
             self.follower.volume, self.follower.muted = self.volume, self.muted
             await self.follower.set_active(True)
             self.room, self.following = room, True
+            self.last_error = None
             log.info("following room=%s", room)
             return True
 

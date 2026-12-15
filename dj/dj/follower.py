@@ -6,6 +6,7 @@ so every decision (one restart per track/seek/resume, drift > 300 ms, retries) i
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -38,7 +39,7 @@ class Stream:
     format: str | None = None
 
 
-Resolve = Callable[[str], Awaitable[Stream]]
+Resolve = Callable[..., Awaitable[Stream]]  # (key) or (key, hint): hints are optional
 Spawn = Callable[[list[str], int], object]  # (ffmpeg args, start_ms) -> pipe
 
 
@@ -191,13 +192,25 @@ class Follower:
                 log.exception("stopping pipe failed")
         self.pipe = None
 
-    async def _stream_for(self, key: str) -> Stream:
+    async def _stream_for(self, key: str, hint: dict | None = None) -> Stream:
         hit = self._streams.get(key)
         if hit and self.clock() - hit[1] < RESOLVE_TTL_MS:
             return hit[0]
-        s = await self.resolve(key)
+        s = await self._resolve(key, hint)
         self._streams[key] = (s, self.clock())
         return s
+
+    async def _resolve(self, key: str, hint: dict | None) -> Stream:
+        """Resolve with the track's title/artist/duration hints when the resolver accepts them
+        (origin matches spotify/foreign keys from hints); plain (key) resolvers keep working."""
+        if hint is not None:
+            try:
+                params = inspect.signature(self.resolve).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "hint" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                return await self.resolve(key, hint)
+        return await self.resolve(key)
 
     def _fail(self, key: str) -> None:
         n, _ = self._fails.get(key, (0, 0))
@@ -232,7 +245,7 @@ class Follower:
         self._finished = False
         self._last_restart = self.clock()
         try:
-            stream = await self._stream_for(key)
+            stream = await self._stream_for(key, cur)
         except Exception as e:  # bad key, origin down, non-FLAC 502 ...: skip, keep following the room
             log.warning("resolve failed key=%s err=%s: skipping", key, e)
             self._fail(key)

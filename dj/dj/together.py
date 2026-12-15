@@ -43,23 +43,31 @@ def track_key(video_id: str) -> str:
 
 
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_SPOTIFY_RE = re.compile(r"^spotify:track:[A-Za-z0-9]{22}$")
 _bad_vids_seen: set[str] = set()
 
 
 def map_track(t) -> dict | None:
-    """Upstream track wire -> the follower's track dict. Only ytm keys: origin recovers metadata and serves FLAC."""
+    """Upstream track wire -> the follower's track dict. YouTube ids gain the ytm: key origin
+    recovers metadata for; spotify: ids pass through (origin matches them from the hints)."""
     if not isinstance(t, dict):
         return None
     vid = t.get("videoId")
     if not isinstance(vid, str) or not vid:
         return None
-    if not _VIDEO_ID_RE.fullmatch(vid):
+    if _VIDEO_ID_RE.fullmatch(vid):
+        key = track_key(vid)
+    elif _SPOTIFY_RE.fullmatch(vid):
+        key = vid
+    elif vid.startswith("ytm:track:") and _VIDEO_ID_RE.fullmatch(vid[len("ytm:track:"):]):
+        key = vid
+    else:
         if vid not in _bad_vids_seen:
             _bad_vids_seen.add(vid)
-            log.warning("ignoring track with invalid videoId")
+            log.warning("ignoring track with unmappable videoId")
         return None
     dur = t.get("durationMs")
-    return {"key": track_key(vid), "title": t.get("title") or "", "artist": t.get("artist") or "",
+    return {"key": key, "title": t.get("title") or "", "artist": t.get("artist") or "",
             "album": t.get("album") or "", "durationMs": int(dur) if isinstance(dur, (int, float)) and dur > 0 else None}
 
 
@@ -328,6 +336,13 @@ class TogetherSession:
             except asyncio.CancelledError:
                 raise
             except JoinDenied as e:
+                if str(e) == "bad_secret":
+                    # Our bot secret is wrong/missing server-side: retrying forever changes nothing,
+                    # and the app has already been told "started". Say gone instead.
+                    log.error("join refused (bad_secret): bot secret mismatch; giving up on %s", self.code)
+                    self.tokens.pop(self._key, None)
+                    self._gone("bad_secret")
+                    return
                 log.warning("join refused (%s): this device is still a member under a lost token; "
                             "retrying in %.0fs", e, delay)
             except Exception as e:  # noqa: BLE001  any failure reconnects: network error, 5xx, refused handshake, abnormal close ...
@@ -365,6 +380,10 @@ class TogetherSession:
                     continue
                 if frame.get("type") == "bye":
                     bye = str(frame.get("reason") or "bye")
+                    break
+                if frame.get("type") == "error" and frame.get("code") in ("bad_token", "no_such_party"):
+                    # The server refused our frames: this membership is dead even if the socket lives.
+                    bye = str(frame.get("code"))
                     break
                 if frame.get("type") == "botcmd":
                     self._botcmd(frame)

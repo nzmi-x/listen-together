@@ -74,7 +74,8 @@ def make_app(controller, token: str, normalize_code) -> web.Application:
         following = bool(await controller.start(code, None))  # None: the configured CHANNEL_ID (general channel)
         await controller.report()
         if not following:
-            return _err(409, "no voice channel")
+            err = getattr(controller, "last_error", None)
+            return _err(409, err[1] if err else "no voice channel")
         return web.json_response({"ok": True, "following": following})
 
     async def stop(request: web.Request) -> web.Response:

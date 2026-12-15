@@ -39,9 +39,15 @@ def new_client_id() -> str:
 
 
 def make_resolver(origin_base: str, http: httpx.AsyncClient, timeout: float | None = None):
-    async def resolve(key: str) -> Stream:
+    async def resolve(key: str, hint: dict | None = None) -> Stream:
         kw = {"timeout": timeout} if timeout is not None else {}
-        r = await http.get(f"{origin_base}/stream/{quote(key, safe=':')}", **kw)
+        params = {}
+        if hint:
+            for name in ("title", "artist", "durationMs"):
+                value = hint.get(name)
+                if value:
+                    params[name] = value
+        r = await http.get(f"{origin_base}/stream/{quote(key, safe=':')}", params=params or None, **kw)
         r.raise_for_status()
         j = r.json()
         return Stream(url=j["url"], headers=j.get("headers") or {}, format=j.get("format"))
