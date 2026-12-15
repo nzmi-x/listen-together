@@ -262,6 +262,21 @@ class Cache:
                     await asyncio.sleep(self.retry_delay)
                     continue
                 raise
+            served_key = res.key or track.key
+            if res.provider and track.provider and res.provider != track.provider:
+                # another provider served it: storing under the caller's key poisons that key unless ISRC proves identity
+                want = getattr(track, "isrc", None)
+                got = None
+                known = getattr(resolver, "known", lambda _k: None)
+                serve_meta = known(res.key) if res.key else None
+                caller_meta = known(track.key)
+                if serve_meta is not None:
+                    got = serve_meta.isrc
+                want = want or (caller_meta.isrc if caller_meta is not None else None)
+                if not (want and got and want.upper() == got.upper()):
+                    log.warning("not caching under %s: served by %s without ISRC match (kept under %s)",
+                                track.key, res.provider, served_key)
+                    return self._adopt(served_key, digest, dest)
             log.info("provider=%s download key=%s host=%s bytes=%d ms=%d", res.provider or track.provider, track.key,
                      host, n, int((time.monotonic() - t0) * 1000))
             return self._adopt(track.key, digest, dest)

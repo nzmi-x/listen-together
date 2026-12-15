@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from . import flac
 from .cache import Cache
 from .library import Library
-from .resolver import NoProvider, Resolved, Resolver, Track, find_candidates
+from .resolver import NoProvider, Resolved, Resolver, Track, find_candidates, score_match
 
 MAX_VERIFY = 3  # candidates verified per group
 LOSSY_FORMATS = {"mp4", "mp3", "ogg"}  # known lossy containers: worth keeping if nothing lossless exists
@@ -70,6 +70,9 @@ class Ingestor:
         for label, tracks in groups:
             best: Found | None = None
             for t in tracks[:MAX_VERIFY]:
+                if score_match(t, title=meta["title"], artist=meta["artist"], duration_ms=meta["durationMs"],
+                               isrc=meta.get("isrc")) is None:
+                    continue  # same wrong-song guard as /match: artist/core-title/duration must fit before verifying bytes
                 try:
                     r = await self.resolver.resolve(t.key, hint=t)
                 except (KeyError, httpx.HTTPError, ValueError, NoProvider):

@@ -38,8 +38,13 @@ def max_pending() -> int:
         return DEFAULT_MAX_PENDING
 
 
-def qhash(title: str, artist: str) -> str:
-    norm = [" ".join(title.casefold().split()), " ".join(artist.casefold().split())]
+FAILED_TTL_S = 24 * 3600  # a failed job becomes retryable again after this, instead of skipped_same forever
+SAVE_DEBOUNCE_S = 0.5
+
+
+def qhash(title: str, artist: str, duration_ms=None, isrc: str | None = None) -> str:
+    norm = [" ".join(title.casefold().split()), " ".join(artist.casefold().split()),
+            int(duration_ms or 0), (isrc or "").upper()]
     return hashlib.sha256(json.dumps(norm).encode()).hexdigest()[:32]
 
 
@@ -58,7 +63,7 @@ def clean(raw) -> dict | None:
         job["durationMs"] = d
     if isinstance(raw.get("isrc"), str) and raw["isrc"].strip():
         job["isrc"] = raw["isrc"].strip()[:32]
-    job["h"] = qhash(job["title"], job["artist"])
+    job["h"] = qhash(job["title"], job["artist"], job.get("durationMs"), job.get("isrc"))
     job["tries"] = 0
     return job
 
@@ -84,6 +89,8 @@ class Warmer:
         self._busy: set[str] = set()                         # keys being downloaded right now
         self._wake = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
+        self._dirty = False
+        self._save_task: asyncio.Task | None = None
         self._load()
 
     # ---- persistence -----------------------------------------------------------------------------------
@@ -92,18 +99,34 @@ class Warmer:
             return
         try:
             d = json.loads(self.path.read_text())
-            self.pending = deque(j for j in d.get("queue", []) if isinstance(j, dict) and "h" in j)
-            self.failed = OrderedDict((h, v) for h, v in d.get("failed", {}).items() if isinstance(v, dict))
+            self.pending = deque()
+            for j in d.get("queue", []):
+                if isinstance(j, dict) and "title" in j and "artist" in j:
+                    j["h"] = qhash(j["title"], j["artist"], j.get("durationMs"), j.get("isrc"))
+                    self.pending.append(j)
+            now = time.time()
+            self.failed = OrderedDict()
+            for h, v in d.get("failed", {}).items():
+                if not isinstance(v, dict):
+                    continue
+                job = v.get("job") or {}
+                if isinstance(job, dict) and "title" in job and "artist" in job:
+                    h = qhash(job["title"], job["artist"], job.get("durationMs"), job.get("isrc"))
+                v.setdefault("at", now)  # legacy rows: retryable 24h after load, not instantly
+                self.failed[h] = v
             self.done = OrderedDict((h, k) for h, k in d.get("done", {}).items() if isinstance(k, str))
+            # legacy done hashes (title+artist only) simply age out; new hashes are computed per job
             self.bytes, self.ok = int(d.get("bytes", 0)), int(d.get("ok", 0))
         except (OSError, ValueError, TypeError, AttributeError):
             pass
 
-    def save(self) -> None:
+    def _snapshot(self) -> dict:
+        return {"queue": [*self.active.values(), *self.pending], "failed": dict(self.failed),
+                "done": dict(self.done), "bytes": self.bytes, "ok": self.ok}
+
+    def _save_sync(self, data: dict) -> None:
         if self.path is None:
             return
-        data = {"queue": [*self.active.values(), *self.pending], "failed": dict(self.failed),
-                "done": dict(self.done), "bytes": self.bytes, "ok": self.ok}
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_name(self.path.name + ".tmp")
@@ -112,7 +135,49 @@ class Warmer:
         except OSError as e:
             log.warning("could not persist warm queue: %s", type(e).__name__)
 
+    def save(self) -> None:
+        """Mark dirty and schedule a coalesced write (debounced, off the event loop). stop()/flush_save() force it."""
+        if self.path is None:
+            return
+        self._dirty = True
+        if self._save_task is None or self._save_task.done():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self.flush_save()  # no loop (tests/embedders): write now
+                return
+            self._save_task = loop.create_task(self._save_later())
+
+    async def _save_later(self) -> None:
+        try:
+            await asyncio.sleep(SAVE_DEBOUNCE_S)
+            if self._dirty:
+                self._dirty = False
+                data = self._snapshot()
+                await asyncio.to_thread(self._save_sync, data)
+        except asyncio.CancelledError:
+            pass
+
+    def flush_save(self) -> None:
+        """Synchronous final write (used by stop() and when no event loop is running)."""
+        task, self._save_task = self._save_task, None
+        if task is not None and not task.done():
+            task.cancel()
+        if self._dirty:
+            self._dirty = False
+            self._save_sync(self._snapshot())
+
     # ---- API ---------------------------------------------------------------------------------------------
+    def _failed_expired(self, h: str) -> bool:
+        v = self.failed.get(h)
+        if v is None:
+            return False
+        at = v.get("at")
+        if at is None or time.time() - at >= FAILED_TTL_S:
+            self.failed.pop(h, None)
+            return True
+        return False
+
     def enqueue(self, items: list) -> dict:
         if len(self.pending) >= self.limit:
             raise QueueFull
@@ -125,16 +190,22 @@ class Warmer:
                 continue
             h = job["h"]
             key = self.done.get(h)
-            if (h in queued_now or h in self.active or h in self.failed or any(j["h"] == h for j in self.pending)
+            still_failed = h in self.failed and not self._failed_expired(h)
+            if (h in queued_now or h in self.active or still_failed or any(j["h"] == h for j in self.pending)
                     or (key is not None and self.cache.get(key) is not None)):
                 same += 1
                 continue
+            if len(self.pending) >= self.limit:  # per-item check: a batch must never overshoot the cap
+                if queued:
+                    self._dirty = True; self.flush_save(); self._wake.set()
+                raise QueueFull
             self.done.pop(h, None)  # it was warmed but evicted since: fetch again
             self.pending.append(job)
             queued_now.add(h)
             queued += 1
         if queued:
-            self.save()
+            self._dirty = True
+            self.flush_save()  # one sync write per POST batch (not per job); run_job completions stay debounced
             self._wake.set()
         return {"queued": queued, "skipped_same": same, "rejected": rejected}
 
@@ -215,7 +286,7 @@ class Warmer:
                 self.pending.append(job)
             else:
                 log.warning("warm gave up title=%r artist=%r reason=%s", job["title"], job["artist"], why)
-                self.failed[h] = {"job": job, "reason": why}
+                self.failed[h] = {"job": job, "reason": why, "at": time.time()}
                 while len(self.failed) > FAILED_KEEP:
                     self.failed.popitem(last=False)
         self.save()
@@ -242,4 +313,4 @@ class Warmer:
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        self.save()
+        self.flush_save()

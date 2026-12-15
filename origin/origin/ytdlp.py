@@ -89,6 +89,7 @@ class YtDlpProvider:
         self._urls: OrderedDict[str, tuple[float, str]] = OrderedDict()  # video id -> (resolved at, url)
         self._inflight: dict[str, asyncio.Future] = {}
         self._meta_failed: OrderedDict[str, float] = OrderedDict()  # video id -> when its lookup failed
+        self._meta_inflight: dict[str, asyncio.Future] = {}  # video id -> shared in-flight metadata lookup
 
     def accepts(self, key: str) -> bool:
         return is_ytm(key)
@@ -108,19 +109,21 @@ class YtDlpProvider:
             return self._resolved(key, await asyncio.shield(fut))
         fut = asyncio.get_running_loop().create_future()
         self._inflight[vid] = fut
-        try:
-            url = await self._run(key, vid)
-        except asyncio.CancelledError:
-            fut.cancel()
-            raise
-        except BaseException as e:
-            fut.set_exception(e)
-            fut.exception()  # mark retrieved: no "never retrieved" warning when nobody else was waiting
-            raise
-        else:
-            fut.set_result(url)
-        finally:
+        task = asyncio.ensure_future(self._run(key, vid))
+
+        def _done(t: asyncio.Task) -> None:
             self._inflight.pop(vid, None)
+            if t.cancelled():
+                fut.cancel()
+                return
+            exc = t.exception()
+            if exc is not None:
+                fut.set_exception(exc)
+                fut.exception()  # mark retrieved: no "never retrieved" warning when nobody else was waiting
+            else:
+                fut.set_result(t.result())
+        task.add_done_callback(_done)
+        url = await asyncio.shield(fut)  # cancelling this caller must not cancel the shared run for waiters
         self._urls[vid] = (self.clock(), url)
         self._urls.move_to_end(vid)
         while len(self._urls) > URL_CACHE_MAX:
@@ -137,19 +140,41 @@ class YtDlpProvider:
         """Title / artist / duration of a ytm key via one bounded `yt-dlp -J` run, or None.
 
         One attempt, `self.timeout` seconds. Any failure is negative-cached per video id for META_NEG_TTL_S so a
-        dead video costs no subprocess on later requests. The artist may be "" when the uploader has none."""
+        dead video costs no subprocess on later requests. Concurrent calls for one id share a single run.
+        The artist may be "" when the uploader has none."""
         vid = video_id(key)
         if vid is None:
             return None
         failed = self._meta_failed.get(vid)
         if failed is not None and self.clock() - failed < META_NEG_TTL_S:
             return None
+        if (fut := self._meta_inflight.get(vid)) is not None:
+            return await asyncio.shield(fut)
+        fut = asyncio.get_running_loop().create_future()
+        self._meta_inflight[vid] = fut
+        task = asyncio.ensure_future(self._fetch_metadata(key, vid))
+
+        def _done(t: asyncio.Task) -> None:
+            self._meta_inflight.pop(vid, None)
+            if t.cancelled():
+                fut.cancel()
+                return
+            exc = t.exception()
+            if exc is not None:
+                fut.set_exception(exc)
+                fut.exception()
+            else:
+                fut.set_result(t.result())
+        task.add_done_callback(_done)
+        return await asyncio.shield(fut)
+
+    async def _fetch_metadata(self, key: str, vid: str) -> Track | None:
         argv = [self.bin, "-q", "--no-warnings", "--no-playlist", "-J", f"https://music.youtube.com/watch?v={vid}"]
         t0 = time.monotonic()
         try:
             code, out, _err = await self.runner(argv, self.timeout)
             info = json.loads(out) if code == 0 else None
-        except (TimeoutError, FileNotFoundError, PermissionError, ValueError):
+        except (OSError, ValueError):
             info = None
         if not isinstance(info, dict):
             log.warning("ytdlp metadata id=%s failed", vid)
@@ -169,7 +194,7 @@ class YtDlpProvider:
         ms = int(dur * 1000) if isinstance(dur, (int, float)) and dur > 0 else None
         log.info("ytdlp metadata recovered id=%s title=%r artist=%r ms=%d", vid, title, artist,
                  (time.monotonic() - t0) * 1000)
-        return Track(key=key, provider="ytm", id=key.partition(":")[2], title=title, artist=artist, album="",
+        return Track(key=key, provider="ytm", id=vid, title=title, artist=artist, album="",
                      duration_ms=ms)
 
     def _resolved(self, key: str, url: str) -> Resolved:
@@ -184,7 +209,7 @@ class YtDlpProvider:
         except TimeoutError:
             log.warning("ytdlp resolve key=%s timeout after %.0fs", key, self.timeout)
             raise self._fail(key, f"yt-dlp timed out after {self.timeout:g}s") from None
-        except (FileNotFoundError, PermissionError):
+        except OSError:
             log.warning("ytdlp unavailable: %s is not an executable file", self.bin)
             raise self._fail(key, "yt-dlp unavailable") from None
         ms = (time.monotonic() - t0) * 1000

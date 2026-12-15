@@ -229,7 +229,7 @@ def test_stream_serves_the_ytm_key_as_lossy_never_flac():
     resp = c.get(f"/addon/t/stream/{KEY}")
     assert resp.status_code == 200
     j = resp.json()
-    assert j == {"url": GV, "format": "webm", "lossless": False, "headers": {"User-Agent": UA}, "provider": "ytdlp"}
+    assert j == {"url": "http://testserver/addon/t/audio/ytm:track:hX9S94XsySk", "format": "webm", "lossless": False, "headers": {"User-Agent": UA}, "provider": "ytdlp"}
     assert resp.headers["cache-control"] == "no-store"
 
 

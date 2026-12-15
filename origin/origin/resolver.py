@@ -360,8 +360,13 @@ def fallback_candidates(tracks: list[Track], meta: Track, tol: int = DURATION_TO
         if d is not None and d > tol:
             continue
         same_isrc = bool(meta.isrc and t.isrc and meta.isrc.upper() == t.isrc.upper())
-        if not same_isrc and base_title(t.title) != base_title(meta.title):
-            continue
+        if not same_isrc:
+            if meta.artist:
+                if not artist_ok(meta.artist, t.artist) or base_title(t.title) != base_title(meta.title):
+                    continue
+            else:  # no artist to check: an unknown-duration variant (live/remix/...) must not pass on core title alone
+                if not t.duration_ms or norm(t.title) != norm(meta.title):
+                    continue
         out.append((not same_isrc, norm(t.title) != norm(meta.title), _unknown_last(d), t))
     return [t for *_k, t in sorted(out, key=lambda x: x[:3])]
 
@@ -401,6 +406,8 @@ def score_match(t: Track, *, title: str, artist: str, duration_ms: int | None, i
         return None
     if not artist_ok(artist, t.artist):
         return None
+    if not t.duration_ms and " ".join(t.title.casefold().split()) != " ".join(title.casefold().split()):
+        return None  # unknown candidate duration: a live/remix/acoustic variant must not score on core title alone
     # unknown row duration (provider gives none) is unproven, so it ranks below a close known one
     closeness = (1 - diff / tol) if diff is not None else (0.5 if duration_ms and not t.duration_ms else 1.0)
     exact = " ".join(t.title.casefold().split()) == " ".join(title.casefold().split())
@@ -451,6 +458,7 @@ def merge_rows(per_provider: list[list[Track]]) -> list[Track]:
 SEARCH_TIMEOUT_S = 4.0
 SEARCH_CACHE_TTL_S = 60
 SEARCH_CACHE_MAX = 256
+VERIFY_MEMO_TTL_S = 600
 VERIFY_MEMO_MAX = 1024
 
 BREAKER_TTL_S = 60       # a provider that answered 429 / refused the connection is skipped this long
@@ -460,6 +468,7 @@ META_MAX = 5000
 MAX_FALLBACK_TRIES = 3
 _FAILS = (httpx.HTTPError, ProviderError, KeyError, ValueError)
 _CONNECT_FAILS = (httpx.ConnectError, httpx.ConnectTimeout)
+_BREAKER_FAILS = _CONNECT_FAILS + (httpx.ReadTimeout, httpx.PoolTimeout)  # read/pool timeouts open the breaker too
 
 
 def _rate_limited(e: Exception) -> bool:
@@ -504,6 +513,7 @@ class Resolver:
         self.breaker_ttl = breaker_ttl
         self._open: dict[str, tuple[float, str]] = {}   # provider -> (opened at, reason); in-memory circuit breaker
         self._failing: set[str] = set()                 # providers whose last resolve failed (any reason)
+        self._healthy: set[str] = set()                 # providers that have served successfully this process
         # async (url, headers) -> flac.Verdict; set by the app. Needed for require_flac.
         self.verifier = None
         self._verdicts: OrderedDict[str, object] = OrderedDict()
@@ -547,6 +557,10 @@ class Resolver:
     def open_providers(self) -> dict[str, str]:
         return {p.name: r for p in self.providers if (r := self.circuit_open(p.name))}
 
+    def healthy(self, name: str) -> bool:
+        """True when `name` has served a successful resolve in this process (used to distrust cold cached rows)."""
+        return name in self._healthy
+
     def suspect(self, name: str) -> bool:
         """True when `name` is circuit-open or its last resolve failed: a stored verdict for it is not trusted."""
         return name in self._failing or self.circuit_open(name) is not None
@@ -565,8 +579,8 @@ class Resolver:
                 log.info("provider=%s 429, retrying once in %.1fs", p.name, RETRY_429_S)
                 await self.sleep(RETRY_429_S)
                 out = await fn(*args)
-        except (httpx.HTTPStatusError, *_CONNECT_FAILS) as e:
-            if _rate_limited(e) or isinstance(e, _CONNECT_FAILS):
+        except (httpx.HTTPStatusError, *_BREAKER_FAILS) as e:
+            if _rate_limited(e) or isinstance(e, _BREAKER_FAILS):
                 self._open[p.name] = (self.clock(), why(e))
                 log.warning("provider=%s circuit open for %.0fs (%s)", p.name, self.breaker_ttl, why(e))
             raise
@@ -649,14 +663,20 @@ class Resolver:
         return cls(build_providers(client, spec), index=index, lossy=YtDlpProvider())
 
     async def verify(self, url: str, headers: dict[str, str] | None = None):
-        """flac.Verdict for the bytes behind `url` (memoised by URL; transient failures are not)."""
-        if url in self._verdicts:
-            return self._verdicts[url]
+        """flac.Verdict for the bytes behind `url` (memoised by URL+headers for VERIFY_MEMO_TTL_S; transient failures are not)."""
+        memo_key = (url, tuple(sorted((headers or {}).items())))
+        hit = self._verdicts.get(memo_key)
+        if hit is not None:
+            v, when = hit
+            if self.clock() - when < VERIFY_MEMO_TTL_S:
+                self._verdicts.move_to_end(memo_key)
+                return v
+            self._verdicts.pop(memo_key, None)
         if self.verifier is None:
             raise RuntimeError("Resolver.verifier is not set")
         v = await self.verifier(url, headers or {})
         if v.format != "unknown":
-            self._verdicts[url] = v
+            self._verdicts[memo_key] = (v, self.clock())
             while len(self._verdicts) > VERIFY_MEMO_MAX:
                 self._verdicts.popitem(last=False)
         return v
@@ -676,8 +696,10 @@ class Resolver:
             raise
         except _FAILS:
             self._failing.add(p.name)
+            self._healthy.discard(p.name)
             raise
         self._failing.discard(p.name)
+        self._healthy.add(p.name)
         log.info("provider=%s resolve key=%s id=%s hit ms=%d", p.name, key, id, (time.monotonic() - t0) * 1000)
         # `since`: a cache hit keeps its original timestamp, so the TTL counts from when the choice was
         # made (and a recovered primary is re-checked on schedule), not from the last time it was used.
@@ -688,7 +710,12 @@ class Resolver:
         found: list[Track] = []
         for q in ([meta.isrc] if meta.isrc else []) + [f"{meta.artist} {meta.title}".strip()]:
             try:
-                found = fallback_candidates(await self._call(p, p.search, q), meta)
+                limit = getattr(p, "search_timeout", self.search_timeout)
+                rows = await asyncio.wait_for(self._call(p, p.search, q), limit)
+                found = fallback_candidates(rows, meta)
+            except asyncio.TimeoutError:
+                log.warning("fallback search on %s timeout after %.1fs", p.name, limit)
+                continue
             except _FAILS as e:
                 log.warning("fallback search on %s failed: %s", p.name, why(e))
                 continue

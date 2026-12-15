@@ -210,8 +210,10 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             # every provider that answered served non-FLAC bytes: say so, never label them flac
             return JSONResponse({"error": "upstream bytes failed lossless verification", "detected": bad,
                                  "tried": e.tried}, status_code=502, headers={"Cache-Control": "no-store"})
-        if is_lossy(r):  # last resort: lossy, never labelled flac, no quality claim, not probed
-            body = json.dumps({"url": r.url, "format": ytdlp.audio_format(r.url), "lossless": False,
+        if is_lossy(r):  # last resort: lossy via our relay (googlevideo URLs are IP-bound), never labelled flac
+            base = f"{request.headers.get('x-forwarded-proto') or request.url.scheme}://" \
+                   f"{request.headers.get('x-forwarded-host') or request.headers.get('host') or request.url.netloc}"
+            body = json.dumps({"url": f"{base}/addon/{t}/audio/{id}", "format": ytdlp.audio_format(r.url), "lossless": False,
                                "headers": r.headers, "provider": r.provider}, separators=(",", ":")).encode()
             return Response(b"" if request.method == "HEAD" else body, media_type="application/json",
                             headers={"Cache-Control": "no-store", "Content-Length": str(len(body))})
@@ -317,7 +319,8 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
         row = state["matches"].get(h)
         if row is not None:
             prov = row["key"].partition(":")[0]
-            if provider_open(prov) or (getattr(res(), "suspect", lambda _n: False)(prov)
+            cold = not getattr(res(), "healthy", lambda _n: True)(prov)  # provider never served this process: do not trust cold rows
+            if provider_open(prov) or ((cold or getattr(res(), "suspect", lambda _n: False)(prov))
                                        and await serves_lossless(row["key"]) is None):
                 row = None   # stale: fall through to a fresh search (the cache is overwritten on success)
         if row is None:
