@@ -11,6 +11,7 @@ port never appear in a URL. JSON in, JSON out; a bad body is 422 {"error": ...} 
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -71,7 +72,11 @@ def make_app(controller, token: str, normalize_code) -> web.Application:
         if code is None:
             return _err(422, "code must be a party code")
         log.info("http start")
-        following = bool(await controller.start(code, None))  # None: the configured CHANNEL_ID (general channel)
+        try:
+            following = bool(await asyncio.wait_for(controller.start(code, None), timeout=25))
+        except TimeoutError:
+            log.warning("http start timed out")
+            return _err(409, "bot start timed out; try again")
         await controller.report()
         if not following:
             err = getattr(controller, "last_error", None)

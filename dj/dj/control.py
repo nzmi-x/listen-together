@@ -31,6 +31,8 @@ from .follower import DEFAULT_VOLUME, Follower
 
 log = logging.getLogger(f"{LOG_TAG}.control")
 MAX_CHANNELS = 200  # the session service accepts at most this many
+JOIN_TIMEOUT_S = 15  # voice connect/move waits unbounded in discord.py; never wedge the controller lock
+ATTACH_TIMEOUT_S = 15  # detach+attach to a room, likewise bounded
 REJOIN_GRACE_S = 10.0  # let discord.py's own voice reconnect finish before we look
 
 
@@ -142,7 +144,10 @@ class BotController:
                 log.info("switching from room=%s to room=%s", self.room, room)
                 await self._close_room()
             try:
-                joined = await self.voice.join(channel)
+                joined = await asyncio.wait_for(self.voice.join(channel), timeout=JOIN_TIMEOUT_S)
+            except TimeoutError:
+                await self._error("voice_timeout", "voice connection timed out; try again", room)
+                return False
             except VoiceBusy:
                 await self._error("no_channel", "voice is reconnecting; try again in a moment", room)
                 return False
@@ -152,7 +157,11 @@ class BotController:
                 return False
             self._joined()
             if self.follower is None:
-                self.follower = await self._attach(room)
+                try:
+                    self.follower = await asyncio.wait_for(self._attach(room), timeout=ATTACH_TIMEOUT_S)
+                except TimeoutError:
+                    await self._error("attach_timeout", "attaching to the room timed out; try again", room)
+                    return False
             self.follower.volume, self.follower.muted = self.volume, self.muted
             await self.follower.set_active(True)
             self.room, self.following = room, True

@@ -117,7 +117,10 @@ class RoomSession:
     async def stop(self) -> None:
         for t in self._tasks:
             t.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        try:
+            await asyncio.wait_for(asyncio.gather(*self._tasks, return_exceptions=True), timeout=5)
+        except TimeoutError:
+            log.warning("room session stop: tasks outlived cancel; abandoning them")
         await self.follower.aclose()
 
     async def _run(self) -> None:
@@ -177,7 +180,10 @@ class LobbyLink:
     async def stop(self) -> None:
         if self._task is not None:
             self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(self._task, return_exceptions=True), timeout=5)
+            except TimeoutError:
+                log.warning("lobby stop: task outlived cancel; abandoning it")
 
     async def send(self, msg: dict) -> None:
         if self.ws is None:

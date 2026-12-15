@@ -270,8 +270,16 @@ class TogetherSession:
         side = list(self._side)
         for t in side:
             t.cancel()
-        await asyncio.gather(*self._tasks, *side, return_exceptions=True)
-        await self.follower.aclose()
+        # Bounded: a task stuck past cancellation (a drain awaiting a slow resolve, a side task
+        # waiting on a lock the caller holds) must not wedge the caller's lock forever.
+        try:
+            await asyncio.wait_for(asyncio.gather(*self._tasks, *side, return_exceptions=True), timeout=5)
+        except TimeoutError:
+            log.warning("together session stop: tasks outlived cancel; abandoning them")
+        try:
+            await asyncio.wait_for(self.follower.aclose(), timeout=5)
+        except TimeoutError:
+            log.warning("together session stop: follower close timed out")
 
     def _gone(self, why: str) -> None:
         if self._gone_fired:
@@ -397,7 +405,11 @@ class TogetherSession:
                     q.put((msg, arrived_ms))
         finally:
             q.put(None)
-            await drain
+            try:
+                await asyncio.wait_for(drain, timeout=5)
+            except TimeoutError:
+                drain.cancel()
+                log.warning("together drain outlived the socket; cancelled")
         return bye
 
     async def _ping(self, ws) -> None:
