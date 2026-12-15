@@ -18,6 +18,7 @@ from .branding import APP_NAME, LOG_TAG
 from .config import Config
 from .control import BotController, VoiceBusy
 from .follower import DEFAULT_VOLUME, Follower
+from .httpctl import ControlServer, make_app
 from .pipe import FFmpegPipe
 from .session import LobbyLink, RoomSession, lobby_url, make_resolver, new_client_id, ws_url
 from .together import TogetherSession
@@ -265,6 +266,7 @@ class DJBot(discord.Client):
         self.controller = BotController(DiscordVoice(self), self._to_lobby, self.attach_room, self.detach_room,
                                         volume=DEFAULT_VOLUME,
                                         on_channel=lambda cid: save_channel(self.state_file, cid))
+        self.control_http: ControlServer | None = None  # loopback control API (BOT_HTTP_PORT), started once
 
     async def _to_lobby(self, msg: dict) -> None:
         if self.lobby is not None:
@@ -274,6 +276,20 @@ class DJBot(discord.Client):
         guild = discord.Object(id=self.cfg.guild_id)
         self.tree.add_command(MusicGroup(self), guild=guild)
         await self.tree.sync(guild=guild)
+        await self.start_control_http()
+
+    async def start_control_http(self) -> None:
+        """Bind the loopback control API once (setup_hook runs once per login; the guard makes it once per process).
+        A bind failure is logged and the bot keeps running without it."""
+        if not self.cfg.http_port or self.control_http is not None:
+            return
+        server = ControlServer(make_app(self.controller, self.cfg.control_token, normalize_code), self.cfg.http_port)
+        try:
+            await server.start()
+        except OSError as e:
+            log.error("control API not started: cannot bind 127.0.0.1:%d (%s)", self.cfg.http_port, type(e).__name__)
+            return
+        self.control_http = server
 
     async def on_ready(self) -> None:
         log.info("ready as %s in guild %s", self.user, self.cfg.guild_id)
@@ -324,6 +340,9 @@ class DJBot(discord.Client):
 
     async def close(self) -> None:
         self._closing = True  # our own disconnect on shutdown must not trigger a rejoin
+        if self.control_http is not None:
+            await self.control_http.stop()
+            self.control_http = None
         await self.controller.stop()  # process shutdown: keep the remembered channel for the next start
         if self.lobby is not None:
             await self.lobby.stop()

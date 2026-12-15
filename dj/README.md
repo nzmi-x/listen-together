@@ -139,6 +139,22 @@ service shows it to every member in `state.bot`. `connected` means "in a voice c
 - `/music leave` still drops the room entirely (socket included).
 - Without `BOT_KEY` the bot joins as an ordinary member, as before.
 
+## Loopback control API (optional)
+
+With `BOT_HTTP_PORT` (1-65535) set, the bot serves a small JSON API on `127.0.0.1:<port>` only. `BOT_CONTROL_TOKEN` is
+then required (startup fails without it) and every request must send it as `X-Bot-Token`; anything else is
+`401 {"error":"unauthorized"}`. Neither value is logged. Expose it to the app through your own tunnel/proxy.
+
+| Route | Body | Response |
+|---|---|---|
+| `POST /start` | `{"code": "ABC234"}` | `{"ok":true,"following":bool}`: follow that party in `CHANNEL_ID` |
+| `POST /stop` | `{}` | `{"ok":true}`: silence only, stays a party member and in voice |
+| `POST /volume` | `{"percent": 0-100}` | `{"ok":true,"volume":n}` |
+| `POST /mute` | `{"muted": bool}` | `{"ok":true,"muted":bool}` |
+| `GET /state` | | the `bot.state` object |
+
+A malformed body is `422 {"error": "..."}`.
+
 ## Behaviour notes
 
 - **Seeking:** ffmpeg runs without `-re` (it fills a 1 s ring and blocks, so the first frame is not rate-limited). A
