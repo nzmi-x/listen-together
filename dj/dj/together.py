@@ -176,9 +176,10 @@ class TogetherSession:
     Same surface as session.RoomSession (start/stop/send/controller) so the bot can hold either."""
 
     def __init__(self, base: str, code: str, follower: Follower, http: httpx.AsyncClient, connect,
-                 on_gone=None, tokens: dict | None = None):
+                 on_gone=None, tokens: dict | None = None, on_botcmd=None):
         self.base, self.code, self.follower, self.http, self.connect = base.rstrip("/"), code, follower, http, connect
         self.on_gone = on_gone
+        self.on_botcmd = on_botcmd  # async (frame) -> None, for the host's {"type":"botcmd",...} frames
         self.controller = None  # Together has no bot.* command channel
         self.tokens = tokens if tokens is not None else {}  # (base, code) -> token; in memory only
         self.url = socket_url(self.base, code)
@@ -220,6 +221,21 @@ class TogetherSession:
             t = asyncio.create_task(self.on_gone())
             self._side.add(t)
             t.add_done_callback(self._side.discard)
+
+    def _botcmd(self, frame: dict) -> None:
+        """Hand a bot command to on_botcmd in its own task: a command may stop this very session (which cancels
+        the pump), so it must not run inside the pump. A failing handler is logged, never raised."""
+        if self.on_botcmd is None:
+            return
+
+        async def run():
+            try:
+                await self.on_botcmd(frame)
+            except Exception:  # the handler is the caller's; log it, keep the pump
+                log.exception("bot command failed botAction=%s", frame.get("botAction"))
+        t = asyncio.create_task(run(), name="together-botcmd")
+        self._side.add(t)
+        t.add_done_callback(self._side.discard)
 
     async def _run(self) -> None:
         delay = BACKOFF_START_S
@@ -270,6 +286,9 @@ class TogetherSession:
                 continue
             if frame.get("type") == "bye":
                 return str(frame.get("reason") or "bye")
+            if frame.get("type") == "botcmd":
+                self._botcmd(frame)
+                continue
             try:
                 msg, self.queue = translate(frame, self.queue)
                 if msg is not None:

@@ -197,6 +197,36 @@ class DiscordVoice:
             await g.voice_client.disconnect()
 
 
+async def run_botcmd(controller, code: str, frame: dict) -> None:
+    """Carry out a Together host's bot command (relayed by the server as a botcmd frame). Never raises."""
+    action = frame.get("botAction")
+    try:
+        if action == "start":
+            log.info("botcmd start")
+            await controller.start(code, None)  # None: the configured CHANNEL_ID, the owner's general channel
+        elif action == "stop":
+            log.info("botcmd stop")
+            await controller.stop()  # stops following only; voice stays
+        elif action == "volume":
+            percent = frame.get("percent")
+            if isinstance(percent, bool) or not isinstance(percent, int):
+                log.warning("botcmd volume ignored: no integer percent")
+                return
+            log.info("botcmd volume percent=%d", percent)
+            controller.set_volume(percent)
+        elif action == "mute":
+            muted = frame.get("muted")
+            if not isinstance(muted, bool):
+                log.warning("botcmd mute ignored: no boolean muted")
+                return
+            log.info("botcmd mute muted=%s", muted)
+            controller.set_muted(muted)
+        else:
+            log.warning("botcmd ignored: unknown botAction")
+    except Exception:  # a command must never take the session down
+        log.exception("botcmd %s failed", action if isinstance(action, str) else "?")
+
+
 def state_path() -> Path:
     base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
     return Path(base) / "naz-music" / "channel"
@@ -276,7 +306,8 @@ class DJBot(discord.Client):
         if self.cfg.together_base:
             self.session = TogetherSession(self.cfg.together_base, code, follower, self.http_client,
                                            websockets.connect, on_gone=self.controller.room_gone,
-                                           tokens=self.together_tokens)
+                                           tokens=self.together_tokens,
+                                           on_botcmd=lambda frame: run_botcmd(self.controller, code, frame))
             self.session.start()
             log.info("attached to together party=%s", code)
             return follower

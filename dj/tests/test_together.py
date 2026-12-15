@@ -276,3 +276,49 @@ async def test_bad_frames_do_not_kill_the_pump(rig, fast_sleep):
     s, gone = make_session(rig, FakeHTTP(ok(TOKEN)), conn, slept=fast_sleep)
     await run_until_done(s)
     assert gone == [1]
+
+
+# ---- bot commands ------------------------------------------------------------------------------------------------
+
+async def test_botcmd_frame_goes_to_on_botcmd_and_not_the_follower(rig, fast_sleep):
+    seen = []
+
+    async def on_botcmd(frame):
+        seen.append(frame)
+    cmd = {"type": "botcmd", "botAction": "volume", "percent": 40}
+    pb = playback(pos=0, anchor=rig.clock())
+    conn = Connector([cmd, welcome(pb=pb, server_ms=rig.clock()), {"type": "bye", "reason": "ended"}])
+    s, gone = make_session(rig, FakeHTTP(ok(TOKEN)), conn, slept=fast_sleep)
+    s.on_botcmd = on_botcmd
+    await run_until_done(s)
+    await asyncio.gather(*s._side)
+    assert seen == [cmd]
+    assert rig.resolves == ["ytm:track:abc123"] and gone == [1]  # later frames still reach the follower
+
+
+def test_translate_still_ignores_botcmd():
+    assert translate({"type": "botcmd", "botAction": "start"}, [UP1]) == (None, [UP1])
+
+
+async def test_raising_botcmd_handler_does_not_kill_the_session(rig, fast_sleep):
+    calls = []
+
+    async def on_botcmd(frame):
+        calls.append(frame["botAction"])
+        raise RuntimeError("controller blew up")
+    pb = playback(pos=0, anchor=rig.clock())
+    conn = Connector([{"type": "botcmd", "botAction": "start"}, {"type": "botcmd", "botAction": "stop"},
+                      welcome(pb=pb, server_ms=rig.clock()), {"type": "bye", "reason": "ended"}])
+    s, gone = make_session(rig, FakeHTTP(ok(TOKEN)), conn, slept=fast_sleep)
+    s.on_botcmd = on_botcmd
+    await run_until_done(s)
+    await asyncio.gather(*s._side)
+    assert calls == ["start", "stop"]
+    assert rig.resolves == ["ytm:track:abc123"] and gone == [1]
+
+
+async def test_botcmd_without_a_handler_is_dropped(rig, fast_sleep):
+    conn = Connector([{"type": "botcmd", "botAction": "start"}, {"type": "bye"}])
+    s, gone = make_session(rig, FakeHTTP(ok(TOKEN)), conn, slept=fast_sleep)
+    await run_until_done(s)
+    assert gone == [1] and not [t for t in s._side if t.get_name() == "together-botcmd"]
