@@ -38,9 +38,10 @@ def new_client_id() -> str:
     return CLIENT_PREFIX + secrets.token_hex(4)
 
 
-def make_resolver(origin_base: str, http: httpx.AsyncClient):
+def make_resolver(origin_base: str, http: httpx.AsyncClient, timeout: float | None = None):
     async def resolve(key: str) -> Stream:
-        r = await http.get(f"{origin_base}/stream/{quote(key, safe=':')}")
+        kw = {"timeout": timeout} if timeout is not None else {}
+        r = await http.get(f"{origin_base}/stream/{quote(key, safe=':')}", **kw)
         r.raise_for_status()
         j = r.json()
         return Stream(url=j["url"], headers=j.get("headers") or {}, format=j.get("format"))

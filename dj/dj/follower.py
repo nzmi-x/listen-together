@@ -97,9 +97,12 @@ class Follower:
 
     async def set_active(self, on: bool) -> None:
         """Start/stop producing audio. The room model stays current either way, so start resumes at the right spot."""
+        was_active = self.active
         self.active = on
         if not on:
             self._stop_pipe("inactive")
+        elif was_active and self.pipe is not None and self.pipe.alive:
+            return  # already producing audio: a duplicate set_active(True) must not restart the pipe
         elif self.playing and self.current is not None:
             await self._restart("start")
 
@@ -119,7 +122,7 @@ class Follower:
                 f"{' / ' + fmt_ms(dur) if dur else ''}] ({state}) — room {self.room_code}")
 
     # ---- room events -----------------------------------------------------------------
-    async def on_message(self, msg: dict) -> None:
+    async def on_message(self, msg: dict, arrived_ms: int | None = None) -> None:
         t = msg.get("type")
         if t == "state":
             await self._on_state(msg)
@@ -131,24 +134,32 @@ class Follower:
             self.queue = list(msg.get("queue") or [])
         elif t == "pong":
             if isinstance(msg.get("t0"), (int, float)) and isinstance(msg.get("serverTime"), int):
-                self.sync.sample(int(msg["t0"]), msg["serverTime"], self.clock())
+                self.sync.sample(int(msg["t0"]), msg["serverTime"], self.clock(), arrived_local_ms=arrived_ms)
         elif t == "error":
             log.warning("room error code=%s message=%s", msg.get("code"), msg.get("message"))
 
     async def _on_state(self, m: dict) -> None:
         self.sync.seed(m["serverTime"], self.clock())
+        old_key = (self.current or {}).get("key")
         self.queue, self.index = list(m.get("queue") or []), int(m.get("index") or 0)
         self.playing, self.pos_ms, self.at_ms = bool(m["playing"]), int(m["positionMs"]), int(m["at"])
         self.current = self.queue[self.index] if 0 <= self.index < len(self.queue) else None
+        new_key = (self.current or {}).get("key")
+        if old_key and new_key != old_key:
+            self._fails.pop(old_key, None)  # key changed between states: the old key's budget must not linger
         self._log("state", m.get("hostName"))
         if not self.playing or self.current is None:
             self._stop_pipe("state: not playing")
             return
         key = self.current["key"]
         if self.pipe is None or self.loaded_key != key:
-            if not (self._finished and self.loaded_key == key):
+            dur = self.current.get("durationMs")
+            finished_skip = self._finished and self.loaded_key == key and \
+                (not dur or self.target_ms() >= dur - END_SLACK_MS)
+            if not finished_skip:  # seek-back/repeat: target moved back inside the track -> restart
                 await self._restart("state")
-        elif self.pipe.started and needs_restart(self.target_ms(), self.pipe.position_ms):
+        elif self.pipe.started and self.pipe.aligned and needs_restart(self.target_ms(), self.pipe.position_ms) \
+                and self.clock() - self._last_restart >= RESTART_COOLDOWN_MS:
             await self._restart("state-drift")
 
     async def _on_track(self, m: dict) -> None:
@@ -251,6 +262,7 @@ class Follower:
             self.pipe = None
             return False
         self.loaded_key, self.strategy, self._first_noted = key, mode, False
+        self._last_restart = self.clock()
         self._fast = _FastSeek(self.pipe, self.clock(), host) if mode == "input" else None
         self.spawns += 1
         return True
@@ -280,6 +292,8 @@ class Follower:
     def _align(self, p) -> None:
         """Catch the pipe up to the room. ffmpeg runs faster than real time, so after any start the buffer
         is AHEAD of nothing: it holds audio from `start`, while the room has moved on. Skip that audio."""
+        if self.sync.server_now(self.clock()) < self.at_ms:
+            return  # 350ms play-lead: the room has not reached the anchor yet; do not start early
         behind = self.target_ms() - p.position_ms
         if behind > ALIGN_DONE_MS:
             skipped = p.skip(min(behind // 20, p.buffered_frames))

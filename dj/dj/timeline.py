@@ -48,10 +48,10 @@ class ClockSync:
 
     def seed(self, server_time_ms: int, local_ms: int) -> None:
         if not self._samples:
-            self.offset_ms = server_time_ms - local_ms
+            self.offset_ms = max(self.offset_ms, server_time_ms - local_ms)
 
-    def sample(self, t0_local_ms: int, server_time_ms: int, now_local_ms: int) -> None:
-        rtt = max(now_local_ms - t0_local_ms, 0)
+    def sample(self, t0_local_ms: int, server_time_ms: int, now_local_ms: int, arrived_local_ms: int | None = None) -> None:
+        rtt = max((arrived_local_ms if arrived_local_ms is not None else now_local_ms) - t0_local_ms, 0)
         self._samples = (self._samples + [server_time_ms - (t0_local_ms + rtt // 2)])[-5:]
         self.offset_ms = int(median(self._samples))
 

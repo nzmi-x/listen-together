@@ -110,7 +110,7 @@ async def test_start_normalizes_the_code_and_uses_the_configured_channel(api, ra
 async def test_start_reports_following_false_from_the_controller(api):
     client, _ = await api(FakeController(start_result=False))
     r = await client.post("/start", json={"code": "ABC234"}, headers=AUTH)
-    assert r.status == 200 and await r.json() == {"ok": True, "following": False}
+    assert r.status == 409 and await r.json() == {"error": "no voice channel"}
 
 
 @pytest.mark.parametrize("body", [{}, {"code": ""}, {"code": "ab"}, {"code": "ABC-234"}, {"code": "A" * 13},

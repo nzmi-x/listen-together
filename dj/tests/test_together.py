@@ -22,13 +22,13 @@ from dj.together import (
 from .conftest import FakeWS
 
 TOKEN = "TOPSECRETTOKEN123"
-UP1 = {"videoId": "abc123", "title": "Weird Fishes", "artist": "Radiohead", "album": "In Rainbows",
+UP1 = {"videoId": "abc123ABC12", "title": "Weird Fishes", "artist": "Radiohead", "album": "In Rainbows",
        "thumbnailUrl": "https://i.example/x.jpg", "durationMs": 318_000, "fromAutoplay": False, "addedBy": "m1"}
-UP2 = {"videoId": "def456", "title": "Lift", "artist": "Radiohead", "album": "OKNOTOK",
+UP2 = {"videoId": "def456DEF34", "title": "Lift", "artist": "Radiohead", "album": "OKNOTOK",
        "thumbnailUrl": None, "durationMs": 248_000, "fromAutoplay": True, "addedBy": None}
-M1 = {"key": "ytm:track:abc123", "title": "Weird Fishes", "artist": "Radiohead", "album": "In Rainbows",
+M1 = {"key": "ytm:track:abc123ABC12", "title": "Weird Fishes", "artist": "Radiohead", "album": "In Rainbows",
       "durationMs": 318_000}
-M2 = {"key": "ytm:track:def456", "title": "Lift", "artist": "Radiohead", "album": "OKNOTOK", "durationMs": 248_000}
+M2 = {"key": "ytm:track:def456DEF34", "title": "Lift", "artist": "Radiohead", "album": "OKNOTOK", "durationMs": 248_000}
 
 
 def playback(track=UP1, index=0, playing=True, pos=12_000, anchor=5_000, effective=99_999):
@@ -93,7 +93,7 @@ def test_queue_pong_error_and_ignored_frames():
 async def test_translated_state_drives_follower(rig):
     msg, _ = translate(welcome(pb=playback(pos=0, anchor=rig.clock()), server_ms=rig.clock()), [])
     await rig.f.on_message(msg)
-    assert rig.resolves == ["ytm:track:abc123"] and len(rig.spawned) == 1
+    assert rig.resolves == ["ytm:track:abc123ABC12"] and len(rig.spawned) == 1
     msg, _ = translate({"type": "state", "playback": playback(playing=False), "serverMs": rig.clock()}, [M1, M2])
     await rig.f.on_message(msg)
     assert rig.spawned[0].stopped and rig.f.pipe is None
@@ -198,6 +198,7 @@ def make_session(rig, http, conn, tokens=None, slept=None):
     async def sleep(s):
         if slept is not None:
             slept.append(s)
+        await asyncio.sleep(0)  # yield: an instant fake sleep must not starve the event loop (timeout/cancel)
     s = TogetherSession("https://t.example", "ABC234", rig.f, http, conn, on_gone=on_gone, tokens=tokens)
     s._sleep = sleep
     return s, gone
@@ -218,7 +219,7 @@ async def test_bye_feeds_follower_then_calls_on_gone_once(rig, fast_sleep):
     assert gone == [1] and len(conn.calls) == 1
     url, headers = conn.calls[0]
     assert url == "wss://t.example/ws/parties/ABC234" and headers == {"Authorization": f"Bearer {TOKEN}"}
-    assert rig.resolves == ["ytm:track:abc123"]
+    assert rig.resolves == ["ytm:track:abc123ABC12"]
     assert tokens == {}  # membership over: token dropped
     assert TOKEN not in repr(s)
 
@@ -244,6 +245,7 @@ async def test_404_on_rejoin_calls_on_gone_and_stops(rig, fast_sleep):
     conn = Connector([welcome()])  # closes without bye: transient
     http = FakeHTTP(ok(TOKEN), (404, {"error": "no_such_party", "message": "gone"}), ok("never"))
     s, gone = make_session(rig, http, conn, slept=fast_sleep)
+    s.gone_grace_s = 0.5  # first backoff (2s here) already exceeds it: gone on the first 404 after connect
     await run_until_done(s)
     assert gone == [1] and len(conn.calls) == 1 and len(http.calls) == 2
 
@@ -293,7 +295,7 @@ async def test_botcmd_frame_goes_to_on_botcmd_and_not_the_follower(rig, fast_sle
     await run_until_done(s)
     await asyncio.gather(*s._side)
     assert seen == [cmd]
-    assert rig.resolves == ["ytm:track:abc123"] and gone == [1]  # later frames still reach the follower
+    assert rig.resolves == ["ytm:track:abc123ABC12"] and gone == [1]  # later frames still reach the follower
 
 
 def test_translate_still_ignores_botcmd():
@@ -314,7 +316,7 @@ async def test_raising_botcmd_handler_does_not_kill_the_session(rig, fast_sleep)
     await run_until_done(s)
     await asyncio.gather(*s._side)
     assert calls == ["start", "stop"]
-    assert rig.resolves == ["ytm:track:abc123"] and gone == [1]
+    assert rig.resolves == ["ytm:track:abc123ABC12"] and gone == [1]
 
 
 async def test_botcmd_without_a_handler_is_dropped(rig, fast_sleep):

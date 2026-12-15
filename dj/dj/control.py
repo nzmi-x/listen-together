@@ -189,8 +189,12 @@ class BotController:
             log.info("left voice on command")
             return was
 
-    async def room_gone(self) -> None:
-        """The room we follow no longer exists: stop following it, stay in voice."""
+    async def room_gone(self, code: str | None = None) -> None:
+        """The room we follow no longer exists: stop following it, stay in voice.
+        Bound to a session's room code: a stale session's on_gone is ignored once the controller follows another room."""
+        if code is not None and self.room not in (None, code):
+            log.info("ignoring room_gone for %s: following %s", code, self.room)
+            return
         await self.stop()
         await self.report()
 

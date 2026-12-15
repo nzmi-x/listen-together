@@ -201,6 +201,9 @@ class DiscordVoice:
 async def run_botcmd(controller, code: str, frame: dict) -> None:
     """Carry out a Together host's bot command (relayed by the server as a botcmd frame). Never raises."""
     action = frame.get("botAction")
+    if getattr(controller, "room", None) not in (None, code):
+        log.warning("botcmd ignored: controller is on another room")
+        return
     try:
         if action == "start":
             log.info("botcmd start")
@@ -255,6 +258,7 @@ class DJBot(discord.Client):
         self.cfg = cfg
         self.tree = app_commands.CommandTree(self)
         self.http_client = httpx.AsyncClient(timeout=15, follow_redirects=True)
+        self.resolver_client = httpx.AsyncClient(timeout=60, follow_redirects=True)  # origin resolves may take >15s (REV-C #8)
         self.session: RoomSession | TogetherSession | None = None   # the in-room socket of the room being followed
         self.together_tokens: dict = {}           # Together membership tokens, in memory only (never logged)
         self.follower: Follower | None = None
@@ -313,7 +317,7 @@ class DJBot(discord.Client):
     async def attach_room(self, code: str) -> Follower:
         """Open the in-room session (as the room's renderer when BOT_KEY is set) so the follower gets the timeline."""
         await self.detach_room()
-        follower = Follower(make_resolver(self.cfg.origin_base, self.http_client),
+        follower = Follower(make_resolver(self.cfg.origin_base, self.resolver_client),
                             lambda args, start: FFmpegPipe(args, start),
                             lambda: time.time_ns() // 1_000_000, volume=self.controller.volume)
         follower.room_code, follower.muted, follower.active = code, self.controller.muted, False
@@ -321,14 +325,15 @@ class DJBot(discord.Client):
         self.follower = follower
         if self.cfg.together_base:
             self.session = TogetherSession(self.cfg.together_base, code, follower, self.http_client,
-                                           websockets.connect, on_gone=self.controller.room_gone,
+                                           websockets.connect, on_gone=lambda: self.controller.room_gone(code),
                                            tokens=self.together_tokens,
-                                           on_botcmd=lambda frame: run_botcmd(self.controller, code, frame))
+                                           on_botcmd=lambda frame: run_botcmd(self.controller, code, frame),
+                                           bot_secret=self.cfg.together_bot_secret)
             self.session.start()
             log.info("attached to together party=%s", code)
             return follower
         url = ws_url(self.cfg.session_base, code, new_client_id(), bot_key=self.cfg.bot_key)
-        self.session = RoomSession(url, follower, websockets.connect, on_gone=self.controller.room_gone)
+        self.session = RoomSession(url, follower, websockets.connect, on_gone=lambda: self.controller.room_gone(code))
         self.session.start()
         log.info("attached to room=%s renderer=%s", code, bool(self.cfg.bot_key))
         return follower
@@ -347,4 +352,5 @@ class DJBot(discord.Client):
         if self.lobby is not None:
             await self.lobby.stop()
         await self.http_client.aclose()
+        await self.resolver_client.aclose()
         await super().close()

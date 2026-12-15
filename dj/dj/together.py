@@ -10,6 +10,8 @@ import asyncio
 import inspect
 import json
 import logging
+import re
+from collections import deque
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -40,12 +42,21 @@ def track_key(video_id: str) -> str:
     return f"ytm:track:{video_id}"
 
 
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_bad_vids_seen: set[str] = set()
+
+
 def map_track(t) -> dict | None:
     """Upstream track wire -> the follower's track dict. Only ytm keys: origin recovers metadata and serves FLAC."""
     if not isinstance(t, dict):
         return None
     vid = t.get("videoId")
     if not isinstance(vid, str) or not vid:
+        return None
+    if not _VIDEO_ID_RE.fullmatch(vid):
+        if vid not in _bad_vids_seen:
+            _bad_vids_seen.add(vid)
+            log.warning("ignoring track with invalid videoId")
         return None
     dur = t.get("durationMs")
     return {"key": track_key(vid), "title": t.get("title") or "", "artist": t.get("artist") or "",
@@ -128,10 +139,14 @@ def header_kwarg(connect) -> str:
     return "additional_headers"
 
 
-async def join_room(http: httpx.AsyncClient, base: str, code: str, token: str | None = None) -> str:
+async def join_room(http: httpx.AsyncClient, base: str, code: str, token: str | None = None,
+                    bot_secret: str | None = None) -> str:
     """POST join with the bot's stable identity; with `token`, reclaims that membership. Returns the token.
-    Raises PartyGone on 404, JoinDenied on 401, httpx.HTTPStatusError on anything else non-2xx."""
+    Raises PartyGone on 404, JoinDenied on 401, httpx.HTTPStatusError on anything else non-2xx.
+    `bot_secret` (TOGETHER_BOT_SECRET) goes in X-Bot-Secret when configured; never logged."""
     headers = {"Authorization": f"Bearer {token}"} if token else {}
+    if bot_secret:
+        headers["X-Bot-Secret"] = bot_secret
     r = await http.post(f"{base.rstrip('/')}/api/parties/{quote(code, safe='')}/join", json=IDENTITY, headers=headers)
     if r.status_code == 404:
         raise PartyGone(_err_code(r))
@@ -144,14 +159,15 @@ async def join_room(http: httpx.AsyncClient, base: str, code: str, token: str | 
     return tok
 
 
-async def obtain_token(http: httpx.AsyncClient, base: str, code: str, token: str | None) -> str:
+async def obtain_token(http: httpx.AsyncClient, base: str, code: str, token: str | None,
+                       bot_secret: str | None = None) -> str:
     """Rejoin with the held token first; if it is refused (401), one fresh join."""
     if token:
         try:
-            return await join_room(http, base, code, token)
+            return await join_room(http, base, code, token, bot_secret)
         except JoinDenied:
             log.info("stored membership refused; joining fresh")
-    return await join_room(http, base, code)
+    return await join_room(http, base, code, bot_secret=bot_secret)
 
 
 def _err_code(r) -> str:
@@ -169,6 +185,36 @@ def _handshake_status(e: Exception) -> int | None:
     return code if isinstance(code, int) else None
 
 
+GONE_GRACE_S = 180.0  # a previously-connected party that 404s is retried this long before on_gone
+
+
+class _FrameQueue:
+    """Producer/consumer queue where a still-queued state frame is replaced by the newest state (coalescing):
+    a slow resolve must not make the pump work through superseded states serially. Other frames FIFO."""
+
+    def __init__(self):
+        self._items: deque = deque()
+        self._event = asyncio.Event()
+
+    def put(self, item) -> None:
+        if item is not None and item[0].get("type") == "state":
+            self._items = deque(x for x in self._items if x is None or x[0].get("type") != "state")
+        self._items.append(item)
+        self._event.set()
+
+    async def get(self):
+        while not self._items:
+            self._event.clear()
+            await self._event.wait()
+        item = self._items.popleft()
+        if not self._items:
+            self._event.clear()
+        return item
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
 # ---- the session ----------------------------------------------------------------------------------------------
 
 class TogetherSession:
@@ -176,10 +222,14 @@ class TogetherSession:
     Same surface as session.RoomSession (start/stop/send/controller) so the bot can hold either."""
 
     def __init__(self, base: str, code: str, follower: Follower, http: httpx.AsyncClient, connect,
-                 on_gone=None, tokens: dict | None = None, on_botcmd=None):
+                 on_gone=None, tokens: dict | None = None, on_botcmd=None, bot_secret: str | None = None):
         self.base, self.code, self.follower, self.http, self.connect = base.rstrip("/"), code, follower, http, connect
         self.on_gone = on_gone
         self.on_botcmd = on_botcmd  # async (frame) -> None, for the host's {"type":"botcmd",...} frames
+        self.bot_secret = bot_secret  # TOGETHER_BOT_SECRET -> X-Bot-Secret on join; never logged
+        self._ever_connected = False
+        self._gone_waited = 0.0  # accumulated backoff seconds spent retrying a 404 after a connect (grace budget)
+        self.gone_grace_s = GONE_GRACE_S
         self.controller = None  # Together has no bot.* command channel
         self.tokens = tokens if tokens is not None else {}  # (base, code) -> token; in memory only
         self.url = socket_url(self.base, code)
@@ -209,7 +259,10 @@ class TogetherSession:
     async def stop(self) -> None:
         for t in self._tasks:
             t.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        side = list(self._side)
+        for t in side:
+            t.cancel()
+        await asyncio.gather(*self._tasks, *side, return_exceptions=True)
         await self.follower.aclose()
 
     def _gone(self, why: str) -> None:
@@ -242,10 +295,12 @@ class TogetherSession:
         kw = header_kwarg(self.connect)
         while True:
             try:
-                token = await obtain_token(self.http, self.base, self.code, self.tokens.get(self._key))
+                token = await obtain_token(self.http, self.base, self.code, self.tokens.get(self._key), self.bot_secret)
                 self.tokens[self._key] = token
                 async with self.connect(self.url, **{kw: {"Authorization": f"Bearer {token}"}}) as ws:
                     log.info("connected to together party %s", self.code)
+                    self._ever_connected = True
+                    self._gone_waited = 0.0
                     delay = BACKOFF_START_S
                     self.ws = ws
                     pinger = asyncio.create_task(self._ping(ws))
@@ -262,6 +317,12 @@ class TogetherSession:
                             getattr(ws, "close_code", None), delay)
             except PartyGone as e:
                 self.tokens.pop(self._key, None)
+                if self._ever_connected and self._gone_waited + delay <= self.gone_grace_s:
+                    self._gone_waited += delay
+                    log.warning("party %s 404 after connect; retrying within %.0fs grace", self.code, self.gone_grace_s)
+                    await self._sleep(delay)
+                    delay = min(delay * 2, BACKOFF_MAX_S)
+                    continue
                 self._gone(str(e) or "no_such_party")
                 return
             except asyncio.CancelledError:
@@ -275,27 +336,50 @@ class TogetherSession:
             await self._sleep(delay)
             delay = min(delay * 2, BACKOFF_MAX_S)
 
-    async def _pump(self, ws) -> str | None:
-        """Feed translated frames to the follower until the socket ends. Returns the bye reason, or None."""
-        async for raw in ws:
+    async def _drain(self, q: _FrameQueue) -> None:
+        """Run follower.on_message work off the socket loop: a slow resolve must not stall frame reads."""
+        while True:
+            item = await q.get()
+            if item is None:
+                return
+            msg, arrived_ms = item
             try:
-                frame = json.loads(raw)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(frame, dict):
-                continue
-            if frame.get("type") == "bye":
-                return str(frame.get("reason") or "bye")
-            if frame.get("type") == "botcmd":
-                self._botcmd(frame)
-                continue
-            try:
-                msg, self.queue = translate(frame, self.queue)
-                if msg is not None:
-                    await self.follower.on_message(msg)
+                await self.follower.on_message(msg, arrived_ms)
             except Exception:  # a bad frame must not take the party down
-                log.exception("frame handling failed type=%s", frame.get("type"))
-        return None
+                log.exception("frame handling failed type=%s", msg.get("type"))
+
+    async def _pump(self, ws) -> str | None:
+        """Feed translated frames to the follower until the socket ends. Returns the bye reason, or None.
+        State frames coalesce in the drain queue (newest wins); the ping loop is unaffected."""
+        q = _FrameQueue()
+        drain = asyncio.create_task(self._drain(q), name="together-drain")
+        bye = None
+        try:
+            async for raw in ws:
+                arrived_ms = self.follower.clock()  # frame ARRIVAL time, stamped when read off the socket
+                try:
+                    frame = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                if frame.get("type") == "bye":
+                    bye = str(frame.get("reason") or "bye")
+                    break
+                if frame.get("type") == "botcmd":
+                    self._botcmd(frame)
+                    continue
+                try:
+                    msg, self.queue = translate(frame, self.queue)
+                except Exception:
+                    log.exception("frame handling failed type=%s", frame.get("type"))
+                    continue
+                if msg is not None:
+                    q.put((msg, arrived_ms))
+        finally:
+            q.put(None)
+            await drain
+        return bye
 
     async def _ping(self, ws) -> None:
         while True:

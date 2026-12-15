@@ -3,7 +3,7 @@
 Bound to 127.0.0.1 only. Every route needs `X-Bot-Token: <BOT_CONTROL_TOKEN>` (constant-time compare); the token and
 port never appear in a URL. JSON in, JSON out; a bad body is 422 {"error": ...} and never carries exception text.
 
-    POST /start  {"code": "<party code>"}  -> {"ok": true, "following": bool}
+    POST /start  {"code": "<party code>"}  -> {"ok": true, "following": true}; 409 {"error": "no voice channel"} when not following
     POST /stop   {}                         -> {"ok": true}            silence only: stays a member, stays in voice
     POST /volume {"percent": 0..100}        -> {"ok": true, "volume": n}
     POST /mute   {"muted": bool}            -> {"ok": true, "muted": bool}
@@ -51,7 +51,7 @@ def make_app(controller, token: str, normalize_code) -> web.Application:
     async def body(request: web.Request) -> dict | None:
         if request.content_length is not None and request.content_length > MAX_BODY:
             return None
-        raw = await request.content.read(MAX_BODY + 1)
+        raw = await request.read()
         if len(raw) > MAX_BODY:
             return None
         if not raw.strip():
@@ -73,6 +73,8 @@ def make_app(controller, token: str, normalize_code) -> web.Application:
         log.info("http start")
         following = bool(await controller.start(code, None))  # None: the configured CHANNEL_ID (general channel)
         await controller.report()
+        if not following:
+            return _err(409, "no voice channel")
         return web.json_response({"ok": True, "following": following})
 
     async def stop(request: web.Request) -> web.Response:

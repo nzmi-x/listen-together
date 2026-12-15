@@ -24,13 +24,15 @@ class Config:
     together_base: str | None = None  # Melo Together server; set = follow Together rooms instead of SESSION_BASE
     http_port: int | None = None  # BOT_HTTP_PORT: loopback bot-control HTTP API (127.0.0.1 only); None = off
     control_token: str | None = field(default=None, repr=False)  # BOT_CONTROL_TOKEN: X-Bot-Token for that API
+    together_bot_secret: str | None = field(default=None, repr=False)  # TOGETHER_BOT_SECRET: X-Bot-Secret for the naz-music identity
 
     def __repr__(self) -> str:  # explicit: nothing secret, even if a field's repr is changed later
         host = urlsplit(self.origin_base).netloc
         return (f"Config(guild_id={self.guild_id}, session_base={self.session_base!r}, "
                 f"origin_host={host!r}, channel_id={self.channel_id}, token=<redacted>, "
                 f"bot_key={'<redacted>' if self.bot_key else None}, together_base={self.together_base!r}, "
-                f"http_port={self.http_port}, control_token={'<redacted>' if self.control_token else None})")
+                f"http_port={self.http_port}, control_token={'<redacted>' if self.control_token else None}, "
+                f"together_bot_secret={'<redacted>' if self.together_bot_secret else None})")
 
     __str__ = __repr__
 
@@ -86,4 +88,5 @@ def load(env=None) -> Config:
         together_base=_base(env, "TOGETHER_BASE", None, required=False),
         http_port=http_port,
         control_token=control_token if http_port is not None else None,
+        together_bot_secret=(env.get("TOGETHER_BOT_SECRET") or "").strip() or None,
     )
