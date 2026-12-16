@@ -342,7 +342,7 @@ async def test_watcher_joins_once_when_the_library_stops_reconnecting_without_su
     assert e.voice.joins == ["111"] and e.slept == [10.0, 10.0]
 
 
-async def test_rejoin_is_a_single_attempt_with_one_warning(caplog):
+async def test_rejoin_retries_bounded_times_then_gives_up_once(caplog):
     e = Rejoin()
     await e.ctl.handle({**START, "channelId": "111"})
     e.voice.connected, e.voice.channel, e.voice.can_join = False, (None, None), False
@@ -350,8 +350,8 @@ async def test_rejoin_is_a_single_attempt_with_one_warning(caplog):
     with caplog.at_level("WARNING"):
         e.ctl.voice_dropped()
         assert await e.ctl._rejoin_task is False
-    assert e.voice.joins == ["111"] and e.slept == [10.0]
-    assert len([r for r in caplog.records if "could not rejoin" in r.message]) == 1
+    assert e.voice.joins == ["111"] * 6 and e.slept == [10.0] * 6
+    assert len([r for r in caplog.records if "giving up after retries" in r.message]) == 1
 
 
 async def test_client_exception_on_rejoin_means_the_library_has_it_not_a_failure(caplog):
@@ -363,10 +363,9 @@ async def test_client_exception_on_rejoin_means_the_library_has_it_not_a_failure
     with caplog.at_level("INFO", logger="naz-music.control"):
         e.ctl.voice_dropped()
         assert await e.ctl._rejoin_task is False
-    assert e.voice.joins == ["111"]                                # one attempt, no retry loop
-    assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
-    assert [r.message for r in caplog.records if "rejoin" in r.message] == [
-        "rejoin 111: library already handling it (Already connected to a voice channel.)"]
+    assert e.voice.joins == ["111"] * 6  # bounded attempts, no unbounded loop
+    warnings = [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+    assert len(warnings) == 1 and "giving up after retries" in warnings[0].message
 
 
 async def test_rejoin_never_picks_another_channel_after_a_move_or_leave():

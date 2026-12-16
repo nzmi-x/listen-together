@@ -33,7 +33,7 @@ log = logging.getLogger(f"{LOG_TAG}.control")
 MAX_CHANNELS = 200  # the session service accepts at most this many
 JOIN_TIMEOUT_S = 15  # voice connect/move waits unbounded in discord.py; never wedge the controller lock
 ATTACH_TIMEOUT_S = 15  # detach+attach to a room, likewise bounded
-REJOIN_GRACE_S = 10.0  # let discord.py's own voice reconnect finish before we look
+REJOIN_GRACE_S = 3.0  # let discord.py's own voice reconnect finish before we look (it usually lands in ~3s)
 
 
 class VoiceBusy(Exception):
@@ -259,36 +259,38 @@ class BotController:
             t.cancel()
 
     async def _rejoin(self, cid: str) -> bool:
-        """After a drop: wait the grace period, keep waiting while discord.py is still reconnecting (never join over
-        it), then either confirm the library got us back or, if the voice client is gone, try ONE join. One log line."""
-        await self._sleep(self._rejoin_grace)
-        while self.target == cid and not self.voice.connected and self.voice.reconnecting:
+        """After a drop: poll at grace cadence until discord.py reconnects us or we rejoin
+        ourselves, a few attempts of our own included. Bounded rounds: a dead gateway must
+        not spin this forever (the next drop/start re-arms it)."""
+        for attempt in range(6):
             await self._sleep(self._rejoin_grace)
-        if self.target != cid:  # an explicit leave/move happened meanwhile
-            return False
-        if self.voice.connected:
-            self.voice.keep_audio()  # the player gives up if a reconnect outlasts its own wait: restart it
-            log.info("voice back in channel=%s (discord.py reconnected)", cid)
-            await self.report()
-            return True
-        try:
-            async with self._lock:
-                if self.target != cid or self.voice.connected:
-                    return self.voice.connected
-                ok = await self.voice.join(cid)
-        except VoiceBusy as e:
-            log.info("rejoin %s: library already handling it (%s)", cid, e)
-            return False
-        except Exception as e:
-            ok = False
-            log.warning("rejoin %s failed: %s; staying out until told to join", cid, type(e).__name__)
-        else:
+            while self.target == cid and not self.voice.connected and self.voice.reconnecting:
+                await self._sleep(self._rejoin_grace)
+            if self.target != cid:  # an explicit leave/move happened meanwhile
+                return False
+            if self.voice.connected:
+                self.voice.keep_audio()  # the player gives up if a reconnect outlasts its own wait: restart it
+                log.info("voice back in channel=%s (discord.py reconnected)", cid)
+                await self.report()
+                return True
+            try:
+                async with self._lock:
+                    if self.target != cid or self.voice.connected:
+                        return self.voice.connected
+                    ok = await self.voice.join(cid)
+            except VoiceBusy:
+                continue  # the library took over again: loop and watch for its reconnect
+            except Exception as e:
+                log.warning("rejoin %s failed: %s; retrying", cid, type(e).__name__)
+                ok = False
             if ok:
                 log.info("rejoined voice channel=%s", cid)
-            else:
-                log.warning("could not rejoin voice channel %s; staying out until told to join", cid)
+                await self.report()
+                return True
+            log.warning("rejoin %s attempt %d failed; retrying", cid, attempt + 1)
+        log.warning("rejoin %s: giving up after retries; staying out until told to join", cid)
         await self.report()
-        return bool(ok)
+        return False
 
     def set_volume(self, percent: int) -> None:
         self.volume = max(0, min(100, int(percent)))
