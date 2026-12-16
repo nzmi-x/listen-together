@@ -287,11 +287,11 @@ class DJBot(discord.Client):
         A bind failure is logged and the bot keeps running without it."""
         if not self.cfg.http_port or self.control_http is not None:
             return
-        server = ControlServer(make_app(self.controller, self.cfg.control_token, normalize_code), self.cfg.http_port)
+        server = ControlServer(make_app(self.controller, self.cfg.control_token, normalize_code), self.cfg.http_port, self.cfg.http_host)
         try:
             await server.start()
         except OSError as e:
-            log.error("control API not started: cannot bind 127.0.0.1:%d (%s)", self.cfg.http_port, type(e).__name__)
+            log.error("control API not started: cannot bind %s:%d (%s)", self.cfg.http_host, self.cfg.http_port, type(e).__name__)
             return
         self.control_http = server
 

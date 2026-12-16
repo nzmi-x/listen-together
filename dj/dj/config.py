@@ -23,6 +23,7 @@ class Config:
     bot_key: str | None = field(default=None, repr=False)  # LISTEN_BOT_KEY on the session service
     together_base: str | None = None  # Melo Together server; set = follow Together rooms instead of SESSION_BASE
     http_port: int | None = None  # BOT_HTTP_PORT: loopback bot-control HTTP API (127.0.0.1 only); None = off
+    http_host: str = "127.0.0.1"  # BOT_HTTP_HOST: bind address (a LAN IP when the proxy lives on another host)
     control_token: str | None = field(default=None, repr=False)  # BOT_CONTROL_TOKEN: X-Bot-Token for that API
     together_bot_secret: str | None = field(default=None, repr=False)  # TOGETHER_BOT_SECRET: X-Bot-Secret for the naz-music identity
 
@@ -87,6 +88,7 @@ def load(env=None) -> Config:
         bot_key=(env.get("BOT_KEY") or "").strip() or None,
         together_base=_base(env, "TOGETHER_BASE", None, required=False),
         http_port=http_port,
+        http_host=(env.get("BOT_HTTP_HOST") or "127.0.0.1").strip() or "127.0.0.1",
         control_token=control_token if http_port is not None else None,
         together_bot_secret=(env.get("TOGETHER_BOT_SECRET") or "").strip() or None,
     )
