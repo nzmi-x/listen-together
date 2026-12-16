@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from collections import OrderedDict, deque
 from pathlib import Path
@@ -24,6 +25,7 @@ log = logging.getLogger("origin.warm")
 
 WORKERS = 2
 MAX_TRIES = 3
+RETRY_BACKOFF_S = 20  # attempt gaps 20s/40s: span a provider circuit-breaker window (60s) instead of burning all tries inside it
 MAX_PER_CALL = 200
 DEFAULT_MAX_PENDING = 5000
 DONE_KEEP = 50_000
@@ -48,6 +50,25 @@ def qhash(title: str, artist: str, duration_ms=None, isrc: str | None = None) ->
     return hashlib.sha256(json.dumps(norm).encode()).hexdigest()[:32]
 
 
+# YouTube video items reach the warmer with byline junk in the fields ("Alphaville · 253K views ·
+# 1.3K likes", titles like "Song (Official Music Video)"): matchers compare artist/title literally,
+# so the junk turns good tracks into no-match (and can match a wrong recording). Strip it at intake.
+_STATS_SUFFIX = re.compile(r"\s*·\s*[\d.,]+\s*[KMB]?\s*(views?|likes?|subscribers?)\b.*$", re.I)
+_TITLE_SUFFIX = re.compile(
+    r"\s*[\(\[]\s*(official\s+)?(music\s+video|lyric\s+video|lyrics\s+video|video|audio|mv|visualizer|hd|4k)\s*[\)\]]\s*$", re.I)
+
+
+def _clean_artist(artist: str) -> str:
+    return _STATS_SUFFIX.sub("", artist).strip() or artist
+
+
+def _clean_title(title: str) -> str:
+    prev = None
+    while prev != title:
+        prev, title = title, _TITLE_SUFFIX.sub("", title).strip()
+    return title or prev or title
+
+
 def clean(raw) -> dict | None:
     """A metadata-only job from one request item, or None if it is unusable (or tries to carry a key/URL)."""
     if not isinstance(raw, dict) or any(f in raw for f in _FORBIDDEN):
@@ -55,7 +76,7 @@ def clean(raw) -> dict | None:
     title, artist = raw.get("title"), raw.get("artist")
     if not (isinstance(title, str) and isinstance(artist, str) and title.strip() and artist.strip()):
         return None
-    job = {"title": title.strip()[:300], "artist": artist.strip()[:300]}
+    job = {"title": _clean_title(title.strip()[:300]), "artist": _clean_artist(artist.strip()[:300])}
     if isinstance(raw.get("album"), str):
         job["album"] = raw["album"][:300]
     d = raw.get("durationMs")
@@ -73,10 +94,18 @@ class QueueFull(Exception):
 
 
 class Warmer:
-    def __init__(self, cache, match, resolver, client, path: Path | None = None, limit: int | None = None):
-        """`match(title, artist, duration_ms, isrc) -> {"key": ...} | None`; `resolver`/`client` are callables
-        returning the live Resolver / httpx client (they are created lazily by the app)."""
+    def __init__(self, cache, match, resolver, client, path: Path | None = None, limit: int | None = None,
+                 retry_backoff_s: float | None = None):
+        """`match(title, artist, duration_ms, isrc, exclude_providers) -> {"key": ...} | None`;
+        `resolver`/`client` are callables returning the live Resolver / httpx client (created lazily by the app).
+        `retry_backoff_s` overrides the retry gap (LISTEN_WARM_BACKOFF_S env, else RETRY_BACKOFF_S; tests pass 0)."""
         self.cache, self.match, self._resolver, self._client = cache, match, resolver, client
+        if retry_backoff_s is None:
+            try:
+                retry_backoff_s = float(os.environ.get("LISTEN_WARM_BACKOFF_S", RETRY_BACKOFF_S))
+            except ValueError:
+                retry_backoff_s = RETRY_BACKOFF_S
+        self._retry_backoff_s = retry_backoff_s
         self.path = Path(path) if path else None
         self.limit = limit or max_pending()
         self.pending: deque[dict] = deque()
@@ -223,38 +252,47 @@ class Warmer:
     async def process(self, job: dict) -> tuple[str | None, int, str]:
         """(key, bytes, "") on success; (key|None, 0, reason) on failure; (key, 0, "cached") when already cached.
 
-        A reason starting with "!" is permanent (a wrong-format body): the job is not retried."""
+        A reason starting with "!" is permanent (a wrong-format body): the job is not retried.
+        A failed download (dead signed URL, cut connection) excludes that provider and re-matches:
+        another provider's copy of the same track is worth more than retrying the dead key."""
         t0 = time.monotonic()
-        try:
-            row = await self.match(job["title"], job["artist"], job.get("durationMs"), job.get("isrc"))
-        except Exception as e:
-            return None, 0, f"match error: {type(e).__name__}"
-        if not row:
-            return None, 0, "no match"
-        key = row["key"]
-        if self.cache.get(key) is not None or key in self._busy:
-            return key, 0, "cached"
-        prov, _, tid = key.partition(":")
-        meta = self._resolver().known(key)
-        track = meta or Track(key=key, provider=prov, id=tid, title=job["title"], artist=job["artist"],
-                              album=job.get("album", ""), duration_ms=job.get("durationMs") or 0)
-        self._busy.add(key)
-        try:
-            path = await self.cache.prefetch_checked(track, self._resolver(), client=self._client())
-        except asyncio.CancelledError:
-            raise
-        except DownloadError as e:
-            where = f" host={e.host}" if e.host else ""
-            return key, 0, ("" if e.transient else "!") + f"{e.kind}: {e.detail} (bytes={e.bytes} ms={e.ms}{where})"
-        except NoProvider as e:
-            return key, 0, "unresolvable: " + "; ".join(f"{t['provider']}: {t['error']}" for t in e.tried)[:300]
-        except Exception as e:
-            return key, 0, f"download error: {type(e).__name__}: {str(e)[:120]}"
-        finally:
-            self._busy.discard(key)
-        size = path.stat().st_size
-        log.info("warmed key=%s bytes=%d ms=%d", key, size, int((time.monotonic() - t0) * 1000))
-        return key, size, ""
+        excluded: set[str] = set()
+        last_why = "no match"
+        for _round in range(3):
+            try:
+                row = await self.match(job["title"], job["artist"], job.get("durationMs"), job.get("isrc"),
+                                       exclude_providers=frozenset(excluded))
+            except Exception as e:
+                return None, 0, f"match error: {type(e).__name__}"
+            if not row:
+                return None, 0, last_why
+            key = row["key"]
+            if self.cache.get(key) is not None or key in self._busy:
+                return key, 0, "cached"
+            prov, _, tid = key.partition(":")
+            meta = self._resolver().known(key)
+            track = meta or Track(key=key, provider=prov, id=tid, title=job["title"], artist=job["artist"],
+                                  album=job.get("album", ""), duration_ms=job.get("durationMs") or 0)
+            self._busy.add(key)
+            try:
+                path = await self.cache.prefetch_checked(track, self._resolver(), client=self._client())
+            except asyncio.CancelledError:
+                raise
+            except DownloadError as e:
+                where = f" host={e.host}" if e.host else ""
+                last_why = ("" if e.transient else "!") + f"{e.kind}: {e.detail} (bytes={e.bytes} ms={e.ms}{where})"
+                excluded.add(prov)
+                continue
+            except NoProvider as e:
+                return key, 0, "unresolvable: " + "; ".join(f"{t['provider']}: {t['error']}" for t in e.tried)[:300]
+            except Exception as e:
+                return key, 0, f"download error: {type(e).__name__}: {str(e)[:120]}"
+            finally:
+                self._busy.discard(key)
+            size = path.stat().st_size
+            log.info("warmed key=%s bytes=%d ms=%d", key, size, int((time.monotonic() - t0) * 1000))
+            return key, size, ""
+        return None, 0, last_why
 
     async def run_job(self, job: dict) -> None:
         h = job["h"]
@@ -283,6 +321,14 @@ class Warmer:
             job["tries"] = MAX_TRIES if permanent else job.get("tries", 0) + 1
             if job["tries"] < MAX_TRIES:
                 log.info("warm failed (try %d/%d) title=%r reason=%s", job["tries"], MAX_TRIES, job["title"], why)
+                # Back off before requeueing: provider breakers open for ~60s on a 429, and burning
+                # all tries inside that window parks perfectly matchable tracks as "no match".
+                try:
+                    await asyncio.sleep(self._retry_backoff_s * (2 ** (job["tries"] - 1)))
+                except asyncio.CancelledError:
+                    self.pending.append(job)
+                    self.save()
+                    raise
                 self.pending.append(job)
             else:
                 log.warning("warm gave up title=%r artist=%r reason=%s", job["title"], job["artist"], why)

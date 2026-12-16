@@ -12,9 +12,18 @@ from origin.cache import Cache
 from origin.library import Library
 from origin.resolver import Resolver
 from origin.tracks import TrackIndex
-from origin.warm import MAX_TRIES, Warmer
+from origin.warm import MAX_TRIES, Warmer, clean
 from tests.conftest import range_transport
 from tests.test_fallback import Stub, trk
+
+
+def test_clean_strips_youtube_byline_junk():
+    job = clean({"title": "Soft Spot (Official Music Video)", "artist": "keshi · 49M views · 208K likes"})
+    assert job["title"] == "Soft Spot" and job["artist"] == "keshi"
+    job = clean({"title": "Song (Lyric Video) [HD]", "artist": "Alphaville · 253K views"})
+    assert job["title"] == "Song" and job["artist"] == "Alphaville"
+    job = clean({"title": "Plain Song", "artist": "Plain Artist"})
+    assert job["title"] == "Plain Song" and job["artist"] == "Plain Artist"
 
 
 def tr(title="Get Lucky", artist="Daft Punk", **kw):
@@ -143,7 +152,7 @@ def test_queue_survives_a_restart(tmp_path, cd_flac):
 async def test_cancel_mid_download_requeues_and_leaves_no_partial_blob(tmp_path, cd_flac):
     gate = asyncio.Event()
 
-    async def slow_match(title, artist, d, isrc):
+    async def slow_match(title, artist, d, isrc, exclude_providers=frozenset()):
         await gate.wait()
         return {"key": "qobuz:1"}
 

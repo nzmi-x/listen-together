@@ -85,7 +85,7 @@ def test_stream_match_and_cached_prefetch_replies_carry_the_text(tmp_path, cd_fl
 
 
 async def test_warm_status_lists_up_to_10_failed_samples_with_reasons(tmp_path):
-    async def nomatch(title, artist, d, isrc):
+    async def nomatch(title, artist, d, isrc, exclude_providers=frozenset()):
         return None
 
     w = Warmer(Cache(tmp_path), nomatch, lambda: None, lambda: None, path=tmp_path / "w.json")

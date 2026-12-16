@@ -312,11 +312,15 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             return None
         return r, v
 
-    async def match_row(title: str, artist: str, duration_ms: int | None, isrc: str | None) -> dict | None:
+    async def match_row(title: str, artist: str, duration_ms: int | None, isrc: str | None,
+                        exclude_providers: frozenset[str] = frozenset()) -> dict | None:
         """The /match logic: cached mapping, else search + guards + stream verification. None if no match.
-        A cached mapping whose provider is circuit-open or has been failing is re-verified, never trusted."""
+        A cached mapping whose provider is circuit-open or has been failing is re-verified, never trusted;
+        providers in `exclude_providers` are skipped entirely (the warmer after a dead download)."""
         h = MatchCache.hash(title, artist, duration_ms, isrc)
         row = state["matches"].get(h)
+        if row is not None and row["key"].partition(":")[0] in exclude_providers:
+            row = None
         if row is not None:
             prov = row["key"].partition(":")[0]
             cold = not getattr(res(), "healthy", lambda _n: True)(prov)  # provider never served this process: do not trust cold rows
@@ -327,6 +331,8 @@ def create_app(resolver=None, client: httpx.AsyncClient | None = None, token: st
             found = await res().match(title=title, artist=artist, duration_ms=duration_ms, isrc=isrc)
             tries: dict[str, int] = {}   # per provider, so a dead one cannot use up the budget of the next
             for cand, by, score in found:
+                if cand.provider in exclude_providers:
+                    continue
                 if provider_open(cand.provider) or tries.get(cand.provider, 0) >= MAX_MATCH_TRIES:
                     continue
                 tries[cand.provider] = tries.get(cand.provider, 0) + 1

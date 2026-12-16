@@ -200,8 +200,8 @@ async def test_prefetch_keeps_returning_none_on_failure(tmp_path, aac_mp4):
 async def test_warmer_records_a_specific_reason_and_gives_up_at_once_on_wrong_magic(tmp_path, aac_mp4):
     c, client, calls, stub, r = res(tmp_path, ok(aac_mp4))
 
-    async def match(title, artist, d, isrc):
-        return {"key": "qobuz:1"}
+    async def match(title, artist, d, isrc, exclude_providers=frozenset()):
+        return None if "qobuz" in exclude_providers else {"key": "qobuz:1"}
 
     w = Warmer(c, match, lambda: r, lambda: client, path=tmp_path / "w.json")
     w.enqueue([{"title": "Love Life", "artist": "Stephen Sanchez"}])
@@ -215,8 +215,8 @@ async def test_warmer_retries_a_transient_failure_then_gives_up_with_the_timeout
     c, client, calls, stub, r = res(tmp_path, ok(cd_flac * 4, size=len(cd_flac) // 2, delay=0.1))
     c.total_timeout = 0.15
 
-    async def match(title, artist, d, isrc):
-        return {"key": "qobuz:1"}
+    async def match(title, artist, d, isrc, exclude_providers=frozenset()):
+        return None if "qobuz" in exclude_providers else {"key": "qobuz:1"}
 
     w = Warmer(c, match, lambda: r, lambda: client, path=tmp_path / "w.json")
     w.enqueue([{"title": "T", "artist": "A"}])
@@ -224,3 +224,23 @@ async def test_warmer_retries_a_transient_failure_then_gives_up_with_the_timeout
         await w.run_job(w.pending.popleft())
     assert len(w.pending) == 0 and next(iter(w.failed.values()))["reason"].startswith("timeout:")
     assert w.status()["done"] == 0 and w.status()["bytes"] == 0 and c.count() == 0
+
+
+async def test_warmer_falls_through_to_another_provider_when_the_download_dies(tmp_path, aac_mp4, cd_flac):
+    state = {"n": 0}
+
+    def up(req):
+        state["n"] += 1
+        body = aac_mp4 if state["n"] == 1 else cd_flac  # first provider's copy is not FLAC at all
+        return httpx.Response(200, stream=Stream(body), headers={"content-length": str(len(body))})
+
+    c, client, calls = mk(tmp_path, up)
+    r = Resolver([Stub("qobuz", [trk("qobuz", "1")]), Stub("netease", [trk("netease", "2")])])
+
+    async def match(title, artist, d, isrc, exclude_providers=frozenset()):
+        return {"key": "netease:2"} if "qobuz" in exclude_providers else {"key": "qobuz:1"}
+
+    w = Warmer(c, match, lambda: r, lambda: client, path=tmp_path / "w.json", retry_backoff_s=0)
+    w.enqueue([{"title": "Love Life", "artist": "Stephen Sanchez"}])
+    await w.run_job(w.pending.popleft())
+    assert w.status()["done"] == 1 and w.status()["failed"] == 0 and c.count() == 1

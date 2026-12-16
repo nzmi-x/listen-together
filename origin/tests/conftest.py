@@ -3,6 +3,11 @@ from pathlib import Path
 import httpx
 import pytest
 
+# Warmer retries back off in production; tests must not sleep real seconds per failed job.
+import os as _os
+
+_os.environ.setdefault("LISTEN_WARM_BACKOFF_S", "0")
+
 FIX = Path(__file__).parent / "fixtures"
 
 
