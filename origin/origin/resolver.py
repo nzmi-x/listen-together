@@ -139,8 +139,11 @@ class ArcodProvider:
 class MonochromeProvider:
     """Talks to the Monochrome HiFi API directly (no add-on in between). Keys are "mono:<id>"."""
 
-    def __init__(self, client: httpx.AsyncClient, base: str = MONOCHROME, name: str = "mono"):
+    def __init__(self, client: httpx.AsyncClient, base: str = MONOCHROME, name: str = "mono", session: str = ""):
         self.http, self.base, self.name = client, base, name
+        # Monochrome gatekeeps /track/ behind a playback session (?s=…, a few hours per Turnstile
+        # solve; see MONO_SESSION). Without it every resolve 401s and mono matching is search-only.
+        self._session = session or os.environ.get("MONO_SESSION", "")
 
     async def search(self, q: str) -> list[Track]:
         r = await self.http.get(f"{self.base}/search", params={"q": q, "limit": 20})
@@ -157,7 +160,10 @@ class MonochromeProvider:
         return out
 
     async def resolve(self, id: str) -> Resolved:
-        return Resolved(url=f"{self.base}/track/{id}", headers={})
+        url = f"{self.base}/track/{id}"
+        if self._session:
+            url += f"?s={self._session}"
+        return Resolved(url=url, headers={})
 
 
 MONO_ADDON = "https://bitchord-monochrome-addon.onrender.com"

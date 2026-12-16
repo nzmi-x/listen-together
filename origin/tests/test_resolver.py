@@ -56,3 +56,15 @@ async def test_chain_falls_back_when_primary_fails_or_empty():
         tracks = await res.search("q")
         assert [t.key for t in tracks] == ["mono:154"]
         assert (await res.resolve("mono:154")).url.endswith("/track/154")
+
+
+async def test_mono_resolve_carries_playback_session(monkeypatch):
+    monkeypatch.delenv("MONO_SESSION", raising=False)
+    async with httpx.AsyncClient() as c:
+        plain = await MonochromeProvider(c).resolve("42")
+        assert plain.url.endswith("/track/42") and "?s=" not in plain.url
+        withsess = await MonochromeProvider(c, session="S3SS").resolve("42")
+        assert withsess.url.endswith("/track/42?s=S3SS")
+        monkeypatch.setenv("MONO_SESSION", "ENV1")
+        envsess = await MonochromeProvider(c).resolve("42")
+        assert envsess.url.endswith("/track/42?s=ENV1")
