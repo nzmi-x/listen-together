@@ -7,6 +7,7 @@ import pytest
 import os as _os
 
 _os.environ.setdefault("LISTEN_WARM_BACKOFF_S", "0")
+_os.environ.setdefault("LISTEN_MATCH_GAP_S", "0")
 
 FIX = Path(__file__).parent / "fixtures"
 

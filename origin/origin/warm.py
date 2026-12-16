@@ -107,6 +107,12 @@ class Warmer:
                 retry_backoff_s = RETRY_BACKOFF_S
         self._retry_backoff_s = retry_backoff_s
         self._breaker_poll_s = 2.0   # while every provider circuit is open, wait instead of burning tries
+        try:
+            self._match_gap_s = float(os.environ.get("LISTEN_MATCH_GAP_S", 0.5))
+        except ValueError:
+            self._match_gap_s = 0.5
+        self._match_gate = asyncio.Lock()
+        self._last_match_at = 0.0
         self.path = Path(path) if path else None
         self.limit = limit or max_pending()
         self.pending: deque[dict] = deque()
@@ -263,7 +269,12 @@ class Warmer:
             return
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout_s:
-            if any(r.circuit_open(n) is None for n in names):
+            def _open(n: str) -> bool:
+                return r.circuit_open(n) is not None
+            # qobuz+netease both open is enough to pause: mono answering empty (its soft-throttle
+            # shape) must not let the queue burst through two open breakers.
+            both_main_open = {"qobuz", "netease"} <= set(names) and _open("qobuz") and _open("netease")
+            if not both_main_open and any(not _open(n) for n in names):
                 return
             await asyncio.sleep(self._breaker_poll_s)
 
@@ -278,6 +289,14 @@ class Warmer:
         last_why = "no match"
         for _round in range(3):
             await self._wait_providers()
+            # Global match pacing: a queue of fast-failing jobs otherwise bursts hundreds of
+            # searches a minute into the providers, reopening breakers and drawing empty
+            # (soft-throttled) mono results. Downloads dominate real work, so this costs nothing.
+            async with self._match_gate:
+                gap_wait = self._last_match_at + self._match_gap_s - time.monotonic()
+                if gap_wait > 0:
+                    await asyncio.sleep(gap_wait)
+                self._last_match_at = time.monotonic()
             try:
                 row = await self.match(job["title"], job["artist"], job.get("durationMs"), job.get("isrc"),
                                        exclude_providers=frozenset(excluded))
