@@ -106,6 +106,7 @@ class Warmer:
             except ValueError:
                 retry_backoff_s = RETRY_BACKOFF_S
         self._retry_backoff_s = retry_backoff_s
+        self._breaker_poll_s = 2.0   # while every provider circuit is open, wait instead of burning tries
         self.path = Path(path) if path else None
         self.limit = limit or max_pending()
         self.pending: deque[dict] = deque()
@@ -250,6 +251,22 @@ class Warmer:
                  "reason": v.get("reason", "")} for v in list(self.failed.values())[-n:]][::-1]
 
     # ---- work --------------------------------------------------------------------------------------------
+    async def _wait_providers(self, timeout_s: float = 180.0) -> None:
+        """Pause while EVERY provider circuit is open. Failing jobs into an open breaker burns their
+        retries instantly (searches return nothing in ms), and the retry burst re-opens the breaker
+        the moment it half-expires — a few hundred queued jobs can wipe themselves out in a minute.
+        Waiting costs one worker-turn; the other worker draining real downloads is unaffected in
+        practice because downloads only start after a successful search."""
+        r = self._resolver()
+        names = [p.name for p in getattr(r, "providers", [])]
+        if not names:
+            return
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            if any(r.circuit_open(n) is None for n in names):
+                return
+            await asyncio.sleep(self._breaker_poll_s)
+
     async def process(self, job: dict) -> tuple[str | None, int, str]:
         """(key, bytes, "") on success; (key|None, 0, reason) on failure; (key, 0, "cached") when already cached.
 
@@ -260,6 +277,7 @@ class Warmer:
         excluded: set[str] = set()
         last_why = "no match"
         for _round in range(3):
+            await self._wait_providers()
             try:
                 row = await self.match(job["title"], job["artist"], job.get("durationMs"), job.get("isrc"),
                                        exclude_providers=frozenset(excluded))

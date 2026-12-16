@@ -244,3 +244,27 @@ async def test_warmer_falls_through_to_another_provider_when_the_download_dies(t
     w.enqueue([{"title": "Love Life", "artist": "Stephen Sanchez"}])
     await w.run_job(w.pending.popleft())
     assert w.status()["done"] == 1 and w.status()["failed"] == 0 and c.count() == 1
+
+
+async def test_warmer_waits_out_open_circuits_instead_of_burning_the_job(tmp_path, cd_flac):
+    def up(req):
+        return httpx.Response(200, stream=Stream(cd_flac), headers={"content-length": str(len(cd_flac))})
+
+    c, client, calls = mk(tmp_path, up)
+    r = Resolver([Stub("qobuz", [trk("qobuz", "1")])])
+    state = {"n": 0}
+
+    def circuit_open(name):  # open for the first polls, then the TTL lapses
+        state["n"] += 1
+        return "HTTP 429" if state["n"] < 4 else None
+
+    r.circuit_open = circuit_open
+
+    async def match(title, artist, d, isrc, exclude_providers=frozenset()):
+        assert state["n"] >= 4, "matched while every circuit was still open"
+        return {"key": "qobuz:1"}
+
+    w = Warmer(c, match, lambda: r, lambda: client, path=tmp_path / "w.json", retry_backoff_s=0)
+    w._breaker_poll_s = 0.01
+    key, size, why = await w.process({"title": "T", "artist": "A"})
+    assert why == "" and size == len(cd_flac) and c.count() == 1
