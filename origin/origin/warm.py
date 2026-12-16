@@ -132,6 +132,7 @@ class Warmer:
             for j in d.get("queue", []):
                 if isinstance(j, dict) and "title" in j and "artist" in j:
                     j["h"] = qhash(j["title"], j["artist"], j.get("durationMs"), j.get("isrc"))
+                    j.pop("retry_at", None)  # monotonic deadlines do not survive a reboot; run due
                     self.pending.append(j)
             now = time.time()
             self.failed = OrderedDict()
@@ -321,14 +322,10 @@ class Warmer:
             job["tries"] = MAX_TRIES if permanent else job.get("tries", 0) + 1
             if job["tries"] < MAX_TRIES:
                 log.info("warm failed (try %d/%d) title=%r reason=%s", job["tries"], MAX_TRIES, job["title"], why)
-                # Back off before requeueing: provider breakers open for ~60s on a 429, and burning
-                # all tries inside that window parks perfectly matchable tracks as "no match".
-                try:
-                    await asyncio.sleep(self._retry_backoff_s * (2 ** (job["tries"] - 1)))
-                except asyncio.CancelledError:
-                    self.pending.append(job)
-                    self.save()
-                    raise
+                # Back off before the next try: provider breakers open for ~60s on a 429, and burning
+                # all tries inside that window parks perfectly matchable tracks as "no match". The
+                # worker skips not-yet-due jobs (retry_at) instead of sleeping on this one.
+                job["retry_at"] = time.monotonic() + self._retry_backoff_s * (2 ** (job["tries"] - 1))
                 self.pending.append(job)
             else:
                 log.warning("warm gave up title=%r artist=%r reason=%s", job["title"], job["artist"], why)
@@ -339,10 +336,16 @@ class Warmer:
 
     async def _worker(self) -> None:
         while True:
-            if not self.pending:
+            due = bool(self.pending) and self.pending[0].get("retry_at", 0) <= time.monotonic()
+            if not due:
+                wait_s: float | None = None
+                if self.pending:
+                    wait_s = max(0.05, min(self.pending[0].get("retry_at", 0) - time.monotonic(), 30))
                 self._wake.clear()
-                if not self.pending:
-                    await self._wake.wait()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=wait_s)
+                except TimeoutError:
+                    pass
                 continue
             await self.run_job(self.pending.popleft())
             if self.pending:
